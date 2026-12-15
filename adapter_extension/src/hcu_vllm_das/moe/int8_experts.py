@@ -23,11 +23,21 @@ def _device_architecture(device=None):
 
 def _parallel_supported(p):
     # PassThrough declares output reduced; this expert delegates AR to Core.
-    if (p.use_passthrough_all2all or p.enable_eplb or p.dp_size != 1
+    if (p.use_passthrough_all2all or p.enable_eplb
             or p.pcp_size != 1 or p.is_sequence_parallel):
         return False
-    return not p.use_ep or (p.ep_size in (2, 8) and p.tp_size == 1
-                           and p.all2all_backend == "allgather_reducescatter")
+    if p.use_ep:
+        if p.tp_size != 1:
+            return False
+        if p.ep_size == 2:
+            return (
+                p.dp_size in (1, 2)
+                and p.all2all_backend in ("allgather_reducescatter", "deepep_high_throughput")
+            )
+        if p.ep_size == 8:
+            return p.dp_size == 1 and p.all2all_backend == "allgather_reducescatter"
+        return False
+    return p.dp_size == 1
 
 
 def is_deepseek_v4_clamped_profile(config):
@@ -65,8 +75,9 @@ def config_rejection(config):
             (8, 256, 256, 32, 4096, 2048, 8),
             (8, 192, 192, 24, 4096, 1536, 8),
         }
+        allowed_elastic = (None, 1, p.dp_size) if p.ep_size == 2 else (None, 1)
         if (m.in_dtype != torch.bfloat16 or (geometry not in profiles and not deepseek_v4)
-                or m.elastic_ep_max_dp_size not in (None, 1)):
+                or m.elastic_ep_max_dp_size not in allowed_elastic):
             return 'INT8 EP requires qualified EP2, MiMo EP8 or Hy3 EP8 geometry'
         arches = (('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938'))
         if _device_architecture() not in arches:
@@ -170,7 +181,13 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
         tensor_architecture = _device_architecture(hidden_states.device)
         if tensor_architecture is None or tensor_architecture != published_architecture:
             raise ValueError('INT8 ASM tensor device differs from the published provider architecture')
-        if (expert_tokens_meta is not None or apply_router_weight_on_input
+        allow_ht_meta = (
+            self.moe_config.moe_parallel_config.all2all_backend
+            == 'deepep_high_throughput'
+            and isinstance(expert_tokens_meta, mk.ExpertTokensMetadata)
+        )
+        if ((expert_tokens_meta is not None and not allow_ht_meta)
+                or apply_router_weight_on_input
                 or a1q_scale is not None or a2_scale is not None
                 or global_num_experts != self.moe_config.num_experts):
             raise ValueError('INT8 ASM received an unsupported routing/quantization contract')
@@ -191,6 +208,8 @@ class HcuAiterInt8Experts(mk.FusedMoEExpertsModular):
                 raise ValueError('INT8 ASM received an unsupported EP routing contract')
         elif expert_map is not None:
             raise ValueError('INT8 ASM received an unexpected non-EP routing map')
+        if hidden_states.shape[0] == 0:
+            return
         from .fused_moe_aiter import apply_aiter_int8_moe
         result = apply_aiter_int8_moe(
             hidden_states=hidden_states, w1=w1, w2=w2, topk_weights=topk_weights,

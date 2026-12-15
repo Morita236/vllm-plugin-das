@@ -45,7 +45,10 @@ def cpu_stage_fixture(monkeypatch):
         # count is arg6 after the output in the actual stage ABI.
         count, stage = args[6], args[-5]
         seen['stages'].append(stage)
-        assert torch.count_nonzero(output) == 0
+        # Stage 0 (`first`) is allocated via torch.empty; only Stage 1 (`second`)
+        # requires zero-init when ops.moe_sum reduces remote EP routes.
+        if stage == 1:
+            assert torch.count_nonzero(output) == 0
         if int(count):
             output.fill_(2 if stage == 0 else 4)
 

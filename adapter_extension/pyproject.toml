@@ -61,4 +61,13 @@ where = ["src"]
 include = ["hcu_vllm_das", "hcu_vllm_das.*", "triton_tmp_dir"]
 
 [tool.setuptools.package-data]
-hcu_vllm_das = ["csrc/*.cpp", "csrc/*.cu"]
+hcu_vllm_das = [
+  "csrc/*.cpp",
+  "csrc/*.cu",
+  "csrc/moe_sort/*.hip",
+  "csrc/moe_sort/build.sh",
+  "csrc/moe_sort/README.md",
+  "csrc/masked_moe_sum/*.hip",
+  "csrc/masked_moe_sum/build.sh",
+  "csrc/masked_moe_sum/README.md",
+]

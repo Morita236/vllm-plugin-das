@@ -447,13 +447,14 @@ def test_ep_uses_explicit_qualified_global_profile_after_real_local_miss(monkeyp
     assert any('ep-global-profile' in event for event in events)
 
 
-@pytest.mark.parametrize('kind', ['not-opted-in', 'tokens5', 'fp16', 'unknown-sol', 'shuffle', 'padded'])
+@pytest.mark.parametrize('kind', ['not-opted-in', 'bad-plan-tokens5', 'fp16', 'unknown-sol', 'shuffle', 'padded'])
 def test_unqualified_ep_profile_uses_complete_official_fallback(monkeypatch, kind):
-    args = ep_inputs(5 if kind == 'tokens5' else 1)
+    args = ep_inputs(5 if kind == 'bad-plan-tokens5' else 1)
     if kind == 'fp16':
         args['hidden_states'].dtype = torch.float16
         args['output_dtype'] = torch.float16
     profile = native_config()
+    if kind == 'bad-plan-tokens5':profile.config['SOL_ID1'] = 0
     if kind == 'unknown-sol':profile.config['SOL_ID1'] = 99999
     if kind == 'shuffle':profile.need_shuffle = True
     if kind == 'padded':profile.config['PADDED_K'] = 4096
@@ -466,7 +467,7 @@ def test_unqualified_ep_profile_uses_complete_official_fallback(monkeypatch, kin
     monkeypatch.setattr(provider, '_load_aiter_api', lambda: api)
     monkeypatch.setattr(provider, '_load_triton_fallback', lambda: lambda **kw: fallbacks.append(kw) or 'fallback')
     assert provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=kind != 'not-opted-in') == 'fallback'
-    assert lookups == ([128] if kind in ('not-opted-in', 'tokens5', 'fp16') else [128, 256])
+    assert lookups == ([128] if kind in ('not-opted-in', 'fp16') else [128, 256])
     assert fallbacks[0]['expert_map'] is args['expert_map']
     assert fallbacks[0]['w1'] is args['w1'] and fallbacks[0]['hidden_states'] is args['hidden_states']
 
@@ -515,11 +516,11 @@ def test_untested_token_counts_do_not_borrow_a_global_profile(monkeypatch, token
         return False, SimpleNamespace(solution_type=None, config=None)
     monkeypatch.setattr(provider, '_load_aiter_api', lambda: SimpleNamespace(
         quant_type_w8a8='int8_w8a8', get_config=lookup,
-        aiter_moe=lambda **kw: pytest.fail('untested token count launched'),
+        aiter_moe=lambda **kw: pytest.fail('missing global profile launched'),
     ))
     monkeypatch.setattr(provider, '_load_triton_fallback', lambda: lambda **kw: fallbacks.append(kw) or 'fallback')
     assert provider.apply_aiter_int8_moe(**args, allow_ep_global_profile=True) == 'fallback'
-    assert lookups == [128]
+    assert lookups == [128, 256]
     assert fallbacks[0]['hidden_states'] is args['hidden_states']
     assert fallbacks[0]['w1'] is args['w1'] and fallbacks[0]['expert_map'] is args['expert_map']
     assert fallbacks[0]['use_int8_w8a8'] and fallbacks[0]['per_channel_quant']

@@ -145,7 +145,9 @@ def _aiter_expert_mask(expert_map: object) -> object:
     return torch.cat((mask, expert_map.new_zeros((1,))))
 
 
-def _shape(tensor: object, rank: int, label: str) -> tuple[int, ...]:
+def _shape(
+    tensor: object, rank: int, label: str, *, allow_zero_first: bool = False
+) -> tuple[int, ...]:
     shape = getattr(tensor, "shape", None)
     if not isinstance(shape, tuple):
         try:
@@ -153,7 +155,9 @@ def _shape(tensor: object, rank: int, label: str) -> tuple[int, ...]:
         except TypeError as error:
             raise ValueError(f"{label} has no tensor shape") from error
     if len(shape) != rank or not all(
-        isinstance(value, int) and value > 0 for value in shape
+        isinstance(value, int)
+        and (value >= 0 if (allow_zero_first and idx == 0) else value > 0)
+        for idx, value in enumerate(shape)
     ):
         raise ValueError(f"{label} must have a positive rank-{rank} shape")
     return shape
@@ -271,14 +275,20 @@ def apply_aiter_int8_moe(
     if activation_name not in ("silu", "gelu"):
         raise ValueError(f"HCU AITER INT8 MoE does not support {activation_name} activation")
 
-    m, k = _shape(hidden_states, 2, "hidden_states")
+    m, k = _shape(hidden_states, 2, "hidden_states", allow_zero_first=True)
     e, n1, weight_k = _shape(w1, 3, "w1")
     e2, n2, intermediate = _shape(w2, 3, "w2")
-    topk_m, top_k = _shape(topk_ids, 2, "topk_ids")
+    topk_m, top_k = _shape(topk_ids, 2, "topk_ids", allow_zero_first=True)
     if weight_k != k or e2 != e or intermediate * 2 != n1 or topk_m != m:
         raise ValueError("AITER INT8 MoE received inconsistent tensor shapes")
-    if _shape(topk_weights, 2, "topk_weights") != (m, top_k):
+    if _shape(topk_weights, 2, "topk_weights", allow_zero_first=True) != (m, top_k):
         raise ValueError("AITER INT8 MoE top-k weights and IDs must match")
+    if m == 0:
+        if output is not None:
+            return output
+        return torch.empty(
+            (0, n2), dtype=output_dtype, device=getattr(hidden_states, "device", None)
+        )
 
     global_num_experts = int(getattr(moe_config, "num_experts", e))
     clamp_limit = getattr(moe_config, "swiglu_limit", None)
@@ -330,22 +340,32 @@ def apply_aiter_int8_moe(
             and expert_map is not None and global_num_experts == 256
             and problem[1:] == (128, 1024, 2048, 2048, 8)
             and getattr(hidden_states, "dtype", None) == torch.bfloat16
-            and output_dtype == torch.bfloat16 and activation_name == "silu"
-            and m in qualified_profiles):
+            and output_dtype == torch.bfloat16 and activation_name == "silu"):
         profile_found, profile = api.get_config(
             m, global_num_experts, n1, n2, k, top_k, 0,
             getattr(hidden_states, "dtype", None), api.quant_type_w8a8,
             activation=activation_name, use_shuffle=0, spec_sol_type="asm",
         )
         values = getattr(profile, "config", None)
+        plan = (
+            tuple(values.get(name) for name in ("SOL_ID1", "SOL_ID2", "BLOCK_SIZE_M"))
+            if isinstance(values, dict)
+            else None
+        )
+        plan_valid = (
+            plan == qualified_profiles[m]
+            if m in qualified_profiles
+            else (
+                plan is not None
+                and all(isinstance(v, int) and v > 0 for v in plan)
+            )
+        )
         if (profile_found and getattr(profile, "solution_type", None) == "asm"
                 and not getattr(profile, "need_shuffle", False)
                 and not getattr(profile, "need_shuffle_scale", False)
                 and isinstance(values, dict) and values.get("PADDED_K") is None
                 and not values.get("USE_SHUFFLE", 0)
-                and tuple(values.get(name) for name in (
-                    "SOL_ID1", "SOL_ID2", "BLOCK_SIZE_M",
-                )) == qualified_profiles[m]):
+                and plan_valid):
             found, selected = True, profile
             _record_once(logging.INFO, "selected-ep-global-profile:E256-after-local-miss",
                          problem, "asm", selected)

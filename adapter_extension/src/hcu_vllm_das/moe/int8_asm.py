@@ -2,7 +2,166 @@
 
 from __future__ import annotations
 
+import ctypes
+import functools
+import logging
+import os
+import subprocess
+from pathlib import Path
+
 import torch
+
+_LOG = logging.getLogger(f"vllm.{__name__}")
+
+
+def _is_gfx936_cuda_device(device) -> bool:
+    if getattr(device, "type", None) != "cuda":
+        return False
+    try:
+        arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+        return isinstance(arch, str) and arch.split(":", 1)[0] == "gfx936"
+    except Exception:
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def _load_dpep_act_quant():
+    if os.environ.get("VLLM_HCU_DPEP_ACT_QUANT", "1") == "0":
+        return None
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_DPEP_ACT_QUANT_LIB",
+            "~/.local/lib/dpep-opt/libdpep_act_quant.so",
+        )
+    ).expanduser()
+    try:
+        fn = ctypes.CDLL(str(lib_path)).dpep_act_quant
+    except (OSError, AttributeError) as exc:
+        _LOG.warning("dpep_act_quant unavailable (%s); falling back to silu_and_mul+quant", exc)
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    _LOG.info("HCU AITER INT8 MoE enabled fused dpep_act_quant (%s)", lib_path)
+    return fn
+
+
+@functools.lru_cache(maxsize=1)
+def _load_moe_map_sort():
+    if os.environ.get("VLLM_HCU_MOE_MAP_SORT", "1") == "0":
+        return None
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_MOE_MAP_SORT_LIB",
+            "~/.local/lib/vllm-hcu/libmoe_map_sort_v1.so",
+        )
+    ).expanduser()
+    try:
+        fn = ctypes.CDLL(str(lib_path)).hcu_moe_map_and_sort_v1
+    except (OSError, AttributeError) as exc:
+        _LOG.warning("moe_map_sort unavailable (%s); retaining _route_kernel + moe_sorting_fwd", exc)
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    _LOG.info("HCU AITER INT8 MoE enabled fused pure-HIP moe_map_and_sort_v1 (%s)", lib_path)
+    return fn
+
+
+@functools.lru_cache(maxsize=1)
+def _load_masked_moe_sum():
+    if os.environ.get("VLLM_HCU_MASKED_MOE_SUM", "1") == "0":
+        return None
+    lib_path = Path(
+        os.environ.get(
+            "VLLM_HCU_MASKED_MOE_SUM_LIB",
+            "~/.local/lib/vllm-hcu/libmasked_moe_sum_v1.so",
+        )
+    ).expanduser()
+    if not lib_path.is_file():
+        build_sh = (
+            Path(__file__).resolve().parent.parent
+            / "csrc"
+            / "masked_moe_sum"
+            / "build.sh"
+        )
+        if build_sh.is_file():
+            try:
+                subprocess.run(
+                    ["bash", str(build_sh), str(lib_path)],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except Exception as exc:
+                _LOG.warning("Failed to build masked_moe_sum (%s): %s", build_sh, exc)
+                return None
+    try:
+        fn = ctypes.CDLL(str(lib_path)).hcu_masked_moe_sum_v1
+    except (OSError, AttributeError) as exc:
+        _LOG.warning("masked_moe_sum unavailable (%s); retaining torch.zeros + ops.moe_sum", exc)
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    _LOG.info("HCU AITER INT8 MoE enabled pure-HIP masked_moe_sum_v1 (%s)", lib_path)
+    return fn
+
+
+def _select_tuned_sol_id1(
+    default_sol_id1: int,
+    sol_id2: int,
+    block: int,
+    m: int,
+    w1_shape: tuple[int, ...],
+    w2_shape: tuple[int, ...],
+) -> int:
+    """Return empirically optimal bit-exact gfx936 Stage-1 SOL_ID for EP2 E=128 Qwen4."""
+    if os.environ.get("VLLM_HCU_MOE_TUNED_SOL1", "1") == "0":
+        return default_sol_id1
+    if (
+        block == 16
+        and sol_id2 == 20000
+        and w1_shape == (128, 1024, 2048)
+        and w2_shape == (128, 2048, 512)
+    ):
+        if 8 <= m <= 16:
+            return 10006
+        if 17 <= m <= 256:
+            return 10007
+    return default_sol_id1
 
 
 def unsupported_reason(arguments: dict[str, object], native: object) -> str | None:
@@ -135,12 +294,15 @@ def execute(
         and output.is_contiguous()
         and output.data_ptr() % 16 == 0
     )
+    if m == 0:
+        return output if reuse_output else torch.empty(
+            (0, w2.shape[1]), dtype=output_dtype, device=hidden_states.device
+        )
     top_k = topk_ids.shape[1]
     routes = m * top_k
     block = config["BLOCK_SIZE_M"]
-    sorting_routes, domain = _prepare_sorting_routes(
-        topk_ids, expert_map, global_num_experts, w1.shape[0]
-    )
+    local_num_experts = w1.shape[0]
+    domain = global_num_experts if expert_map is None else local_num_experts
     # At most block-1 padding entries per expert; one extra block per expert
     # gives a conservative upper bound without reading device route counts.
     capacity = routes + domain * block
@@ -152,25 +314,73 @@ def execute(
     )
     positions = torch.empty(2 * domain, device=device, dtype=torch.int32)
     count = torch.empty(1, device=device, dtype=torch.int32)
-    native.moe_sorting_fwd(
-        sorting_routes,
-        topk_weights,
-        ids,
-        weights,
-        experts,
-        positions,
-        count,
-        None,
-        domain,
-        block,
-        None,
-    )
 
-    # Zero remote routes before activation and reduction. Each stage writes
-    # only locally owned routes, and capture retains these device-side writes.
-    first = torch.zeros((routes, w1.shape[1]), dtype=output_dtype, device=device)
+    is_gfx936 = _is_gfx936_cuda_device(device)
+    fused_sort = _load_moe_map_sort() if is_gfx936 else None
+    default_max_m = "192" if domain <= 128 else "128"
+    max_fused_m = int(os.environ.get("VLLM_HCU_MOE_MAP_SORT_MAX_M", default_max_m))
+    if (
+        fused_sort is not None
+        and m <= max_fused_m
+        and global_num_experts <= 256
+        and domain <= 256
+        and topk_ids.is_cuda
+    ):
+        rc = fused_sort(
+            topk_ids.data_ptr(),
+            1 if topk_ids.dtype == torch.int64 else 0,
+            topk_weights.data_ptr(),
+            expert_map.data_ptr() if expert_map is not None else 0,
+            ids.data_ptr(),
+            weights.data_ptr(),
+            experts.data_ptr(),
+            positions.data_ptr(),
+            count.data_ptr(),
+            m,
+            top_k,
+            global_num_experts,
+            domain,
+            block,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"hcu_moe_map_and_sort_v1 launch failed with rc={rc}")
+    else:
+        sorting_routes, domain = _prepare_sorting_routes(
+            topk_ids, expert_map, global_num_experts, local_num_experts
+        )
+        native.moe_sorting_fwd(
+            sorting_routes,
+            topk_weights,
+            ids,
+            weights,
+            experts,
+            positions,
+            count,
+            None,
+            domain,
+            block,
+            None,
+        )
+
+    # `asm_fmoe_a8` mode=1 only consumes sorted local routes written by mode=0,
+    # so `first` needs no zero-init; when `masked_moe_sum` is active, `second`
+    # also needs no zero-init because remote/invalid routes are skipped.
+    first = torch.empty((routes, w1.shape[1]), dtype=output_dtype, device=device)
     hidden_q, hidden_scale = per_token_quant_int8(hidden_states)
     out_type = int(output_dtype == torch.bfloat16)
+    sol_id1 = (
+        _select_tuned_sol_id1(
+            config["SOL_ID1"],
+            config["SOL_ID2"],
+            block,
+            m,
+            tuple(w1.shape),
+            tuple(w2.shape),
+        )
+        if is_gfx936
+        else config["SOL_ID1"]
+    )
     native.asm_fmoe_a8(
         first,
         hidden_q,
@@ -185,15 +395,44 @@ def execute(
         w1_scale,
         None,
         0,
-        config["SOL_ID1"],
+        sol_id1,
         out_type,
         0,
         0,
     )
-    activated = torch.empty((routes, w2.shape[2]), dtype=output_dtype, device=device)
-    torch.ops._C.silu_and_mul(activated, first)
-    bridge_q, bridge_scale = per_token_quant_int8(activated)
-    second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
+    fused_aq = (
+        _load_dpep_act_quant()
+        if (output_dtype == torch.bfloat16 and getattr(device, "type", None) == "cuda")
+        else None
+    )
+    if fused_aq is not None and routes > 0:
+        inter = w2.shape[2]
+        bridge_q = torch.empty((routes, inter), dtype=torch.int8, device=device)
+        bridge_scale = torch.empty((routes, 1), dtype=torch.float32, device=device)
+        rc = fused_aq(
+            first.data_ptr(),
+            bridge_q.data_ptr(),
+            bridge_scale.data_ptr(),
+            routes,
+            inter,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"dpep_act_quant launch failed with hipError_t={rc}")
+    else:
+        activated = torch.empty((routes, w2.shape[2]), dtype=output_dtype, device=device)
+        torch.ops._C.silu_and_mul(activated, first)
+        bridge_q, bridge_scale = per_token_quant_int8(activated)
+
+    masked_sum = (
+        _load_masked_moe_sum()
+        if (is_gfx936 and (w2.shape[1] & 7) == 0)
+        else None
+    )
+    if masked_sum is not None:
+        second = torch.empty((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
+    else:
+        second = torch.zeros((m, top_k, w2.shape[1]), dtype=output_dtype, device=device)
     native.asm_fmoe_a8(
         second,
         bridge_q,
@@ -216,5 +455,22 @@ def execute(
     result = output if reuse_output else torch.empty(
         (m, w2.shape[1]), dtype=output_dtype, device=device
     )
-    ops.moe_sum(second, result)
+    if masked_sum is not None:
+        rc = masked_sum(
+            second.data_ptr(),
+            topk_ids.data_ptr(),
+            1 if topk_ids.dtype == torch.int64 else 0,
+            expert_map.data_ptr() if expert_map is not None else 0,
+            result.data_ptr(),
+            m,
+            top_k,
+            w2.shape[1],
+            global_num_experts,
+            out_type,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"hcu_masked_moe_sum_v1 failed with rc={rc}")
+    else:
+        ops.moe_sum(second, result)
     return result
