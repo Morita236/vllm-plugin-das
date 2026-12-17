@@ -5,12 +5,15 @@ from vllm.models.deepseek_v4.amd import model as core_model
 
 from ..dsv4_registration import is_channel_quantization
 from ..quantization.dsv4_scale_loader import ChannelScaleParameters, load_channel_scales
+from .dsv4_gfx936 import use_gfx936_reference_ops
 
 
 class ChannelDeepseekV4Model(ChannelScaleParameters, core_model.DeepseekV4Model):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._hcu_channel_scales = is_channel_quantization(vllm_config.quant_config)
+        if self._hcu_channel_scales:
+            use_gfx936_reference_ops(self)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:
@@ -26,6 +29,8 @@ class DSparkDeepseekV4ForCausalLM(ChannelScaleParameters, core_dspark.DSparkDeep
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._hcu_channel_scales = is_channel_quantization(vllm_config.quant_config)
+        if self._hcu_channel_scales:
+            use_gfx936_reference_ops(self)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:
