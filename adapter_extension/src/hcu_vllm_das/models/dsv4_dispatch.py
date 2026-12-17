@@ -7,10 +7,26 @@ from ..dsv4_registration import is_channel_quantization
 from ..quantization.dsv4_scale_loader import ChannelScaleParameters, load_channel_scales
 
 
+def _ct_channel_int8(quant):
+    """Core maps .scale to .weight_scale_inv even on channel-INT8 linears."""
+    if quant is None or quant.get_name() != "compressed-tensors":
+        return False
+    scheme = getattr(quant, "target_scheme_map", {}).get("Linear") or {}
+    weights = scheme.get("weights")
+    inputs = scheme.get("input_activations")
+    return (
+        getattr(weights, "type", None) == "int"
+        and weights.num_bits == 8 and weights.strategy == "channel"
+        and getattr(inputs, "type", None) == "int"
+        and inputs.num_bits == 8 and inputs.strategy == "token" and inputs.dynamic
+    )
+
+
 class ChannelDeepseekV4Model(ChannelScaleParameters, core_model.DeepseekV4Model):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self._hcu_channel_scales = is_channel_quantization(vllm_config.quant_config)
+        quant = vllm_config.quant_config
+        self._hcu_channel_scales = is_channel_quantization(quant) or _ct_channel_int8(quant)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:
