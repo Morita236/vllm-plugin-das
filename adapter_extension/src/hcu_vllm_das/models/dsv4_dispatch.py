@@ -6,6 +6,7 @@ from vllm.models.deepseek_v4.amd import mtp as core_mtp
 
 from ..dsv4_registration import is_channel_quantization
 from ..quantization.dsv4_scale_loader import ChannelScaleParameters, load_channel_scales
+from .dsv4_gfx936 import use_gfx936_reference_ops
 
 
 def _ct_channel_int8(quant):
@@ -53,6 +54,7 @@ class ChannelDeepseekV4Model(ChannelScaleParameters, core_model.DeepseekV4Model)
         self._hcu_channel_scales = is_channel_quantization(quant) or ct_int8
         if ct_int8:
             _adapt_ct_linears(self)
+            use_gfx936_reference_ops(self)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:
@@ -72,6 +74,7 @@ class DeepSeekV4MTP(ChannelScaleParameters, core_mtp.DeepSeekV4MTP):
         self._ct_int8 = _ct_channel_int8(self.quant_config)
         if self._ct_int8:
             _adapt_ct_linears(self)
+            use_gfx936_reference_ops(self)
 
     def load_weights(self, weights):
         if not self._ct_int8:
