@@ -35,6 +35,18 @@ def _reserve_ht_workspace(moe):
     manager.get_simultaneous(((shared,), moe.in_dtype), (intermediate, moe.in_dtype))
 
 
+def _local_tp8(parallel, target):
+    # Core folds the TP ranks into EP. All ranks see the same tokens and
+    # Core reduces the local expert contributions after the modular kernel.
+    return (
+        target.tensor_parallel_size == 8 and target.data_parallel_size == 1
+        and parallel.use_ep and parallel.tp_size == 1
+        and parallel.ep_size == 8 and parallel.dp_size == parallel.pcp_size == 1
+        and not parallel.use_all2all_kernels
+        and parallel.all2all_backend == "allgather_reducescatter"
+    )
+
+
 class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
     def __init__(self, moe, config):
         require_update_preflight()
@@ -45,8 +57,13 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
         target = config.parallel_config
         backend = parallel.all2all_backend
         draft = is_owned_draft(config)
+        self._local_tp8 = not draft and _local_tp8(parallel, target)
+        dp8 = parallel.dp_size == 8 and (
+            (backend == "deepep_auto" and not draft)
+            or (backend == "allgather_reducescatter" and draft)
+        )
         if not (
-            parallel.use_ep and parallel.tp_size == 1 and parallel.dp_size == 8
+            parallel.use_ep and parallel.tp_size == 1 and (dp8 or self._local_tp8)
             and parallel.ep_size == 8 and parallel.pcp_size == 1
             and target.pipeline_parallel_size == 1 and target.decode_context_parallel_size == 1
             and not target.enable_dbo and not target.enable_eplb and not target.enable_elastic_ep
@@ -55,10 +72,9 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
             and getattr(moe.activation, "value", moe.activation) == "silu"
             and moe.swiglu_limit == 10 and moe.swiglu_alpha in (None, 1.0)
             and moe.swiglu_beta in (None, 0.0)
-            and ((backend == "deepep_auto" and not draft)
-                 or (backend == "allgather_reducescatter" and draft))
         ):
-            raise ValueError("V4 SlimQuant requires BF16 SiLU/clamp10, TP1/DP8/EP8 and owned auto/draft transport")
+            raise ValueError("V4 SlimQuant requires BF16 SiLU/clamp10 and EP8 with "
+                             "DP8 auto/draft transport or TP8 local experts")
         offload = config.offload_config
         if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
             raise ValueError("V4 packed expert offload/reload is not qualified")
@@ -132,6 +148,12 @@ class HcuDSV4SlimQuantMoEMethod(FusedMoEMethodBase):
                 ht_prepare = make_prepare(ht_moe, quant, tables, config=self._config)
                 if ht_prepare.buffer is not ll_prepare.buffer:
                     raise RuntimeError("V4 auto HT/LL must share their native buffer")
+            elif self._local_tp8:
+                from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+                    make_moe_prepare_and_finalize_no_dp_ep,
+                )
+                ht_moe = self.moe
+                ht_prepare = make_moe_prepare_and_finalize_no_dp_ep(use_monolithic=False)
             else:
                 ht_moe = self.moe
                 ht_prepare = make_prepare(ht_moe, quant, tables, config=self._config)
