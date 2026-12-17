@@ -80,6 +80,26 @@ class Qwen4ExpForConditionalGeneration(
         configure_head(self.language_model, config)
 
 
+def _mtp_int8_apply(apply):
+    def project(layer, x, bias=None):
+        # fc_hidden receives [tokens, hc_count, hidden]. Both the native
+        # and fake scaled-MM operators expect one matrix of token rows.
+        if x.ndim != 3:
+            return apply(layer, x, bias)
+        out = apply(layer, x.flatten(0, 1), bias)
+        return out.reshape(x.shape[0], x.shape[1], out.shape[-1])
+
+    return project
+
+
 class Qwen4ExpMTP(_PLECheckpointLoader, CoreQwen4ExpMTP):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+            TritonInt8ScaledMMLinearKernel,
+        )
+
+        projection = getattr(self.model, "fc_hidden", None)
+        kernel = getattr(getattr(projection, "scheme", None), "kernel", None)
+        if isinstance(kernel, TritonInt8ScaledMMLinearKernel):
+            kernel.apply_weights = _mtp_int8_apply(kernel.apply_weights)

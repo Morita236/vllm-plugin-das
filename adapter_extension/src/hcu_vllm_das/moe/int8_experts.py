@@ -23,9 +23,14 @@ def _device_architecture(device=None):
 
 def _parallel_supported(p):
     # PassThrough declares output reduced; this expert delegates AR to Core.
-    if (p.use_passthrough_all2all or p.enable_eplb or p.dp_size != 1
+    if (p.use_passthrough_all2all or p.enable_eplb
             or p.pcp_size != 1 or p.is_sequence_parallel):
         return False
+    if p.dp_size != 1:
+        # Core gathers the tokens before local ASM and reduce-scatters their
+        # contributions afterwards. Keep the EP2 expert shape check below.
+        return (p.dp_size == 2 and p.use_ep and p.ep_size == 2
+                and p.tp_size == 1 and p.all2all_backend == "allgather_reducescatter")
     return not p.use_ep or (p.ep_size in (2, 8) and p.tp_size == 1
                            and p.all2all_backend == "allgather_reducescatter")
 
@@ -55,7 +60,7 @@ def config_rejection(config):
     p = m.moe_parallel_config
     deepseek_v4 = is_deepseek_v4_clamped_profile(m)
     if not _parallel_supported(p):
-        return 'INT8 ASM topology is not validated (TP-only EP2/EP8 with allgather_reducescatter or ordinary TP)'
+        return 'INT8 ASM requires ordinary TP, TP-only EP2/EP8 or DP2/EP2 with allgather_reducescatter'
     if p.use_ep:
         geometry = (p.ep_size, m.num_experts, m.num_logical_experts,
                     m.num_local_experts, m.hidden_dim,
@@ -66,7 +71,7 @@ def config_rejection(config):
             (8, 192, 192, 24, 4096, 1536, 8),
         }
         if (m.in_dtype != torch.bfloat16 or (geometry not in profiles and not deepseek_v4)
-                or m.elastic_ep_max_dp_size not in (None, 1)):
+                or m.elastic_ep_max_dp_size not in (None, p.dp_size)):
             return 'INT8 EP requires qualified EP2, MiMo EP8 or Hy3 EP8 geometry'
         arches = (('gfx936',) if m.num_experts == 192 else ('gfx936', 'gfx938'))
         if _device_architecture() not in arches:
