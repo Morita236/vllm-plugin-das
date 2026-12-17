@@ -2,6 +2,7 @@
 
 from vllm.models.deepseek_v4.amd import dspark as core_dspark
 from vllm.models.deepseek_v4.amd import model as core_model
+from vllm.models.deepseek_v4.amd import mtp as core_mtp
 
 from ..dsv4_registration import is_channel_quantization
 from ..quantization.dsv4_scale_loader import ChannelScaleParameters, load_channel_scales
@@ -61,6 +62,21 @@ class ChannelDeepseekV4Model(ChannelScaleParameters, core_model.DeepseekV4Model)
 
 class DeepseekV4ForCausalLM(core_model.DeepseekV4ForCausalLM):
     model_cls = ChannelDeepseekV4Model
+
+
+class DeepSeekV4MTP(ChannelScaleParameters, core_mtp.DeepSeekV4MTP):
+    """Native MTP loads its projections independently of the main model."""
+
+    def __init__(self, *, vllm_config, prefix=""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._ct_int8 = _ct_channel_int8(self.quant_config)
+        if self._ct_int8:
+            _adapt_ct_linears(self)
+
+    def load_weights(self, weights):
+        if not self._ct_int8:
+            return super().load_weights(weights)
+        return load_channel_scales(self, core_mtp.DeepSeekV4MTP.load_weights, weights)
 
 
 class DSparkDeepseekV4ForCausalLM(ChannelScaleParameters, core_dspark.DSparkDeepseekV4ForCausalLM):
