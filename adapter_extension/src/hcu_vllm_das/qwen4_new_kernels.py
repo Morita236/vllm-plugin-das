@@ -94,10 +94,19 @@ def _load_boltops_hc_combine_norm():
         return None
     try:
         from boltops.generic.triton import hc_combine_norm as mod
+        # BoltOPs 0.1.0 re-exports the public function from hc_combine.
+        # Use its provider only when the alias and the shape guard agree.
+        if callable(mod) and not hasattr(mod, "_hc_combine_norm_row_split"):
+            from boltops.generic.triton import hc_combine
+
+            if hc_combine.hc_combine_norm is mod and callable(
+                getattr(hc_combine, "_split_supported", None)
+            ):
+                mod = hc_combine
     except Exception as exc:
         logger.warning("Failed to load boltops hc_combine_norm: %s", exc)
         return None
-    if not hasattr(mod, "_hc_combine_norm_row_split"):
+    if not callable(getattr(mod, "_hc_combine_norm_row_split", None)):
         logger.warning("boltops hc_combine_norm has no row-split (v4) kernel")
         return None
     logger.info(
