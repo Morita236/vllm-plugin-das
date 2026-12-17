@@ -17,6 +17,7 @@ try:  # route through vLLM's handler so install receipts land in serve.log
 except Exception:  # pragma: no cover - vLLM always importable in production
     logger = logging.getLogger(__name__)
 
+_hc_logger = logging.getLogger("vllm.hcu_das_hc")
 _NEW_KERNEL_ROOT = "/jsyadmin/guanyu/qwen4-35b-a3b/new_kernel"
 
 
@@ -132,6 +133,7 @@ def _build_hc_combine_norm_dispatch(mod, orig):
     )
     split_supported = getattr(mod, "_split_supported", None)
     row_split = mod._hc_combine_norm_row_split
+    first_dispatch = True
 
     if not hasattr(torch.ops, "hcu_das_qwen4") or not hasattr(
         torch.ops.hcu_das_qwen4, "hc_combine_norm_v4"
@@ -149,6 +151,7 @@ def _build_hc_combine_norm_dispatch(mod, orig):
             eps: float,
             hc_count: int,
         ) -> tuple[torch.Tensor, torch.Tensor]:
+            nonlocal first_dispatch
             rows, dim = residual.shape
             if (
                 rows >= min_rows
@@ -158,7 +161,7 @@ def _build_hc_combine_norm_dispatch(mod, orig):
                     or split_supported(dim // hc_count)
                 )
             ):
-                return row_split(
+                result = row_split(
                     residual,
                     block_output,
                     injection_logits,
@@ -166,6 +169,13 @@ def _build_hc_combine_norm_dispatch(mod, orig):
                     eps,
                     hc_count,
                 )
+                if first_dispatch:
+                    first_dispatch = False
+                    _hc_logger.info(
+                        "Qwen4 HC row-split dispatched rows=%d hc_dim=%d hc_count=%d",
+                        rows, dim // hc_count, hc_count,
+                    )
+                return result
             return orig(
                 residual,
                 block_output,
@@ -234,7 +244,7 @@ def install_hc_combine_norm_boltops() -> None:
     fused_hc_combine_norm._hcu_boltops_v4 = True
     hc_mod.hc_combine_norm = fused_hc_combine_norm
     hc_conn.hc_combine_norm = fused_hc_combine_norm
-    logger.info("Qwen4 patched hc_combine_norm -> boltops v4 dispatch")
+    _hc_logger.info("Qwen4 patched hc_combine_norm -> boltops v4 dispatch")
 
 
 _GDN_NT_WS_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}

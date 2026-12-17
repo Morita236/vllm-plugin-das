@@ -66,3 +66,40 @@ def test_opt_out_is_preserved(triton_pkg, monkeypatch):
     triton_pkg.hc_combine_norm = mod.hc_combine_norm
     monkeypatch.setenv("VLLM_HCU_HC_COMBINE_BOLTOPS", "0")
     assert kernels._load_boltops_hc_combine_norm() is None
+
+
+def test_only_first_successful_row_split_is_logged(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    ns = SimpleNamespace()
+
+    def register(name, **kwargs):
+        def wrap(fn):
+            ns.hc_combine_norm_v4 = fn
+            fn.register_fake = lambda fake: fake
+            return fn
+        return wrap
+
+    monkeypatch.setattr(kernels, "torch", SimpleNamespace(
+        ops=SimpleNamespace(hcu_das_qwen4=ns),
+        library=SimpleNamespace(custom_op=register),
+    ))
+    info = Mock()
+    monkeypatch.setattr(kernels._hc_logger, "info", info)
+    monkeypatch.setenv("VLLM_HCU_HC_COMBINE_BOLTOPS_MIN_ROWS", "320")
+    mod = _module()
+    mod._hc_combine_norm_row_split = Mock(return_value="fast")
+    call = kernels._build_hc_combine_norm_dispatch(mod, lambda *args: "core")
+    x = SimpleNamespace(shape=(256, 8192), is_contiguous=lambda: True)
+    args = (x, None, None, None, 1e-6, 4)
+    assert call(*args) == "core"
+    x.shape = (10240, 8000)
+    assert call(*args) == "core"
+    info.assert_not_called()
+    x.shape = (10240, 8192)
+    assert call(*args) == "fast"
+    assert call(*args) == "fast"
+    assert mod._hc_combine_norm_row_split.call_count == 2
+    info.assert_called_once()
+    assert info.call_args.args[1:] == (10240, 2048, 4)
