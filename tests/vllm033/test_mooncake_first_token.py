@@ -13,6 +13,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from hcu_vllm_das import first_token as ft
@@ -146,9 +147,8 @@ def test_proxy_eligibility_matrix(monkeypatch):
 
 
 class _FakeResponse:
-    def __init__(self, json_body=None, lines=None, status=200):
+    def __init__(self, json_body=None, status=200):
         self._json = json_body
-        self._lines = lines or []
         self.status_code = status
         self.closed = False
 
@@ -159,12 +159,41 @@ class _FakeResponse:
     def json(self):
         return self._json
 
-    async def aiter_lines(self):
-        for line in self._lines:
-            yield line
-
     async def aclose(self):
         self.closed = True
+
+
+class _ByteStream(httpx.AsyncByteStream):
+    """Exercise real HTTPX decoding across arbitrary transport boundaries."""
+
+    def __init__(self, data):
+        self.data = data
+
+    async def __aiter__(self):
+        for i in range(len(self.data)):
+            yield self.data[i : i + 1]
+
+
+@pytest.mark.parametrize("separator", [b"\n", b"\r", b"\r\n"])
+def test_sse_lines_keep_unicode_across_every_chunk_boundary(separator):
+    expected = ['data: {"text":"中\u0085\u2028\u2029🙂"}', "data: [DONE]"]
+    wire = (separator * 2).join(line.encode() for line in expected)
+
+    class SplitResponse:
+        def __init__(self, cut):
+            self.cut = cut
+
+        async def aiter_bytes(self):
+            yield wire[: self.cut]
+            yield wire[self.cut :]
+
+    async def check():
+        for cut in range(len(wire) + 1):
+            response = SplitResponse(cut)
+            lines = [line async for line in proxy_ft._sse_lines(response)]
+            assert lines == expected
+
+    asyncio.run(check())
 
 
 class _FakeClient:
@@ -191,6 +220,7 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
 ):
     prompt_ids = [10, 20, 30]
     first_tid = 248046
+    decoded_text = " there 中\u0085\u2028\u2029🙂"
 
     def p_post(endpoint, body, headers):
         assert body["max_tokens"] == 1
@@ -241,7 +271,7 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
             "choices": [
                 {
                     "index": 0,
-                    "text": " there",
+                    "text": decoded_text,
                     "finish_reason": "stop",
                     "prompt_token_ids": prompt_ids,
                     "token_ids": [99],
@@ -261,12 +291,15 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
             "choices": [],
             "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
         }
-        return _FakeResponse(
-            lines=[
-                f"data: {json.dumps(d_chunk1)}",
-                f"data: {json.dumps(d_usage)}",
-                "data: [DONE]",
-            ]
+        wire = (
+            f"data: {json.dumps(d_chunk1, ensure_ascii=False)}\r\n\r\n"
+            f"data: {json.dumps(d_usage)}\n\n"
+            "data: [DONE]"
+        )
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", "http://decode/v1/completions"),
+            stream=_ByteStream(wire.encode()),
         )
 
     p_client = _FakeClient(post_handler=p_post)
@@ -320,7 +353,7 @@ def test_stream_first_token_emits_top_level_marker_and_joins_decode(
     assert second_chunk["created"] == 12345
     assert ft.FIRST_TOKEN_KEY not in second_chunk
     assert "prompt_token_ids" not in second_chunk["choices"][0]
-    assert second_chunk["choices"][0]["text"] == " there"
+    assert second_chunk["choices"][0]["text"] == decoded_text
 
     # Usage adjusted by +1 for P's token
     usage_chunk = payloads[2]

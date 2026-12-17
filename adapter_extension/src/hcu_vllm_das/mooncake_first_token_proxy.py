@@ -170,6 +170,22 @@ def _sse(payload):
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
+async def _sse_lines(response):
+    """Read nonempty vLLM SSE lines without splitting Unicode inside JSON."""
+    # HTTPX aiter_lines() also splits on U+0085, U+2028 and U+2029. Only CR
+    # and LF delimit SSE lines. Decode complete lines so UTF-8 may span reads.
+    pending = bytearray()
+    async for chunk in response.aiter_bytes():
+        parts = chunk.replace(b"\r", b"\n").split(b"\n")
+        pending.extend(parts[0])
+        for part in parts[1:]:
+            if pending:
+                yield pending.decode("utf-8")
+            pending = bytearray(part)
+    if pending:
+        yield pending.decode("utf-8")
+
+
 async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_id):
     """Emit P's token before opening D's stream; D emits only subsequent tokens."""
     decode = dict(decode, model=data.get("model"))
@@ -251,8 +267,7 @@ async def stream_first_token(prefill, dp_rank, decode, endpoint, data, request_i
             response.raise_for_status()
             decode_owns_transfer = True
             decoder_acknowledged = False
-            # aiter_lines handles arbitrary HTTP chunk and UTF-8 boundaries.
-            async for line in response.aiter_lines():
+            async for line in _sse_lines(response):
                 if not line.startswith("data: "):
                     continue
                 payload = line[6:]
