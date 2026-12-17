@@ -22,11 +22,36 @@ def _ct_channel_int8(quant):
     )
 
 
+def _flatten_tokens(apply_weights):
+    """Keep the Triton INT8 GEMM two-dimensional for batched projections."""
+    def apply(layer, x, bias=None):
+        if x.ndim <= 2:
+            return apply_weights(layer, x, bias)
+        y = apply_weights(layer, x.flatten(0, -2), bias)
+        return y.reshape(*x.shape[:-1], y.shape[-1])
+
+    return apply
+
+
+def _adapt_ct_linears(model):
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+        TritonInt8ScaledMMLinearKernel,
+    )
+
+    for layer in model.modules():
+        kernel = getattr(getattr(layer, "scheme", None), "kernel", None)
+        if isinstance(kernel, TritonInt8ScaledMMLinearKernel):
+            kernel.apply_weights = _flatten_tokens(kernel.apply_weights)
+
+
 class ChannelDeepseekV4Model(ChannelScaleParameters, core_model.DeepseekV4Model):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         quant = vllm_config.quant_config
-        self._hcu_channel_scales = is_channel_quantization(quant) or _ct_channel_int8(quant)
+        ct_int8 = _ct_channel_int8(quant)
+        self._hcu_channel_scales = is_channel_quantization(quant) or ct_int8
+        if ct_int8:
+            _adapt_ct_linears(self)
 
     def load_weights(self, weights):
         if not self._hcu_channel_scales:
