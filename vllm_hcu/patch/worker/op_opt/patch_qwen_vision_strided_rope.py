@@ -145,7 +145,8 @@ def _project_with_residual(attention, context, residual):
     from vllm_hcu.ops.vision_bias_residual import vision_bias_residual
 
     raw = attention.proj.quant_method.apply(attention.proj, context, bias=None)
-    logger.info_once("HCU vision attention output bias residual fusion selected")
+    if not torch.compiler.is_compiling():
+        logger.info_once("HCU vision attention output bias residual fusion selected")
     return vision_bias_residual(raw, attention.proj.bias, residual)
 
 
@@ -195,6 +196,22 @@ def apply_to_module(module: ModuleType) -> bool:
         quanted_norm=None,
         input_norm=None,
     ):
+        # The block calls this helper directly. Preserve a subclass, instance
+        # override or later wrapper, including one that delegates to forward.
+        # Dynamo can misidentify a bound method's __func__ during tracing.
+        if residual is not None and (
+            type(self) is not cls
+            or cls.forward is not forward
+            or "forward" in self.__dict__
+        ):
+            return residual + self(
+                input_norm(x) if input_norm is not None else x,
+                cu_seqlens=cu_seqlens,
+                rotary_pos_emb_cos=rotary_pos_emb_cos,
+                rotary_pos_emb_sin=rotary_pos_emb_sin,
+                max_seqlen=max_seqlen,
+                sequence_lengths=sequence_lengths,
+            )
         if input_norm is not None:
             from vllm_hcu.ops.vision_layer_norm_quant import apply_or_original
             x, quanted_norm = apply_or_original(input_norm, x, self.qkv)
@@ -277,7 +294,8 @@ def apply_to_module(module: ModuleType) -> bool:
         else:
             output = _project_with_residual(self, context, residual)
         if fused_bias:
-            logger.info_once("HCU vision bias rotary fusion selected from %s", __file__)
+            if not torch.compiler.is_compiling():
+                logger.info_once("HCU vision bias rotary fusion selected from %s", __file__)
             if os.environ.get("VLLM_HCU_VISION_BIAS_ROTARY_AUDIT") == "1":
                 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
@@ -303,7 +321,8 @@ def apply_to_module(module: ModuleType) -> bool:
                     "HCU vision bias rotary full attention audit bitwise equal rows=%d",
                     rows,
                 )
-        logger.info_once("HCU vision strided rotary selected from %s", __file__)
+        if not torch.compiler.is_compiling():
+            logger.info_once("HCU vision strided rotary selected from %s", __file__)
         return output
 
     @functools.wraps(original)

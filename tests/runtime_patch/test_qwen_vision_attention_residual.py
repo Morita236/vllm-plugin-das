@@ -7,6 +7,101 @@ import torch
 from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as patch
 
 
+def test_compiled_attention_keeps_residual_projection(monkeypatch):
+    from vllm_hcu.ops import vision_strided_rotary
+
+    monkeypatch.setenv("VLLM_HCU_VISION_STRIDED_ROPE", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_ROTARY", "0")
+    monkeypatch.setattr(patch, "_supports", lambda *_: True)
+
+    def rotate(packed, *_):
+        qk = packed[:, :, :2304].reshape(-1, 2, 16, 72)
+        return qk.transpose(0, 1).contiguous()
+
+    monkeypatch.setattr(vision_strided_rotary, "vision_strided_rotary", rotate)
+    # Distinguish residual projection from ordinary projection in the graph.
+    monkeypatch.setattr(patch, "_project_with_residual", lambda _, x, r: x + r + 7)
+
+    class Attention(torch.nn.Module):
+        def qkv(self, x):
+            return x.repeat(1, 1, 3), None
+
+        def attn(self, query, **kwargs):
+            return query
+
+        def proj(self, x):
+            return x, None
+
+        def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            return x
+
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen2_5_VisionAttention = Attention
+    patch.apply_to_module(module)
+    attention = Attention()
+
+    def run(x):
+        return attention._vllm_hcu_vision_attention_with_residual(
+            x, None, None, None, None, None, residual=x
+        )
+
+    x = torch.ones(2, 1, 1152, dtype=torch.bfloat16)
+    compiled = torch.compile(run, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(x), x + x + 7)
+
+
+@pytest.mark.parametrize("override", ["subclass", "instance", "wrapper"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_residual_honors_replaced_attention_forward(monkeypatch, override, enabled):
+    from types import MethodType
+
+    monkeypatch.setenv("VLLM_HCU_VISION_STRIDED_ROPE", str(int(enabled)))
+    monkeypatch.setenv("VLLM_HCU_VISION_NORM_QUANT", "0")
+    calls = []
+
+    class Attention(torch.nn.Module):
+        qkv = None
+
+        def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            calls.append("base")
+            return x
+
+    module = ModuleType(patch.TARGET_MODULE)
+    module.Qwen2_5_VisionAttention = Attention
+    patch.apply_to_module(module)
+    installed = Attention.forward
+
+    def custom_forward(self, x, **kwargs):
+        calls.append("override")
+        return installed(self, x, **kwargs) + 7
+
+    if override == "subclass":
+        class CustomAttention(Attention):
+            forward = custom_forward
+
+        attention = CustomAttention()
+    else:
+        attention = Attention()
+        if override == "instance":
+            attention.forward = MethodType(custom_forward, attention)
+        else:
+            Attention.forward = custom_forward
+
+    def normalize(x):
+        calls.append("norm")
+        return x * 2
+
+    monkeypatch.setattr(patch, "_supports", lambda *_: False)
+    x = torch.ones(2, 1, 1152)
+    out = attention._vllm_hcu_vision_attention_with_residual(
+        x, None, None, None, None, None, residual=x, input_norm=normalize
+    )
+    torch.testing.assert_close(out, x + (x * 2 + 7))
+    assert calls == ["norm", "override", "base"]
+
+
 @pytest.mark.parametrize("eligible", [False, True])
 def test_output_projection_preserves_bias_rounding_and_fallback(monkeypatch, eligible):
     from vllm_hcu.ops import vision_bias_residual

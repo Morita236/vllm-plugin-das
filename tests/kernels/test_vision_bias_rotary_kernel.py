@@ -1,5 +1,7 @@
 import pytest
 import torch
+
+from tests.fixtures.vision_rotary import require_rotary_kernel
 from vllm_hcu.ops.vision_bias_rotary import vision_bias_rotary
 from vllm_hcu.ops.vision_strided_rotary import _rotary_contiguous_output
 
@@ -7,6 +9,11 @@ pytestmark = [
     pytest.mark.hcu,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required"),
 ]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_reference_kernel():
+    require_rotary_kernel()
 
 
 @pytest.mark.parametrize("rows", [1, 7, 8192, 65536, 262144, 393216])

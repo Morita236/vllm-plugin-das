@@ -126,8 +126,7 @@ def test_global_norm_hook_keeps_original_call_and_modified_output(monkeypatch):
         finally:handle.remove()
 
 
-@pytest.mark.parametrize("available", [False, True])
-def test_kernel_suite_gates_optional_native_library(monkeypatch, available):
+def _load_kernel_suite():
     import importlib.util
     from pathlib import Path
 
@@ -135,6 +134,25 @@ def test_kernel_suite_gates_optional_native_library(monkeypatch, available):
     spec = importlib.util.spec_from_file_location("vision_norm_kernel_availability_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("current,expected", [(0, False), (1, True)])
+def test_kernel_suite_uses_active_hcu(monkeypatch, current, expected):
+    devices = ("gfx938", "gfx936:sramecc+")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", "test")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties",
+        lambda index: SimpleNamespace(gcnArchName=devices[index]),
+    )
+    assert _load_kernel_suite()._supported_device() is expected
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_kernel_suite_gates_optional_native_library(monkeypatch, available):
+    module = _load_kernel_suite()
     calls = []
 
     def library_available():

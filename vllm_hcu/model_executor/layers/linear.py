@@ -82,6 +82,7 @@ def _refresh_vision_padding_after_load(param, owner):
 def _vision_default_loader_source(layer, method):
     """Qualify only the real HCU/Triton path which drops loader attributes."""
     if (type(layer) is not RowParallelLinear or getattr(layer, "tp_size", None) != 1
+            or getattr(layer, "_hcu_vision_sleep_mode", False)
             or getattr(layer, "quant_method", None) is not method
             or not henvs.custom_quantization_gemm_enabled()
             or os.environ.get("VLLM_HCU_VISION_GELU_QUANT", "0").lower() not in ("1", "true")

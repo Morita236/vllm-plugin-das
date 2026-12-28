@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from flash_attn.ops.triton.rotary import apply_rotary
+from tests.fixtures.vision_rotary import require_rotary_kernel
 from vllm_hcu.ops.vision_strided_rotary import vision_strided_rotary
 
 pytestmark = [
@@ -10,9 +10,19 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(scope="module")
+def apply_rotary():
+    rotary = require_rotary_kernel()
+    if not callable(getattr(rotary, "apply_rotary", None)):
+        pytest.skip("FlashAttention apply_rotary reference is unavailable")
+    return rotary.apply_rotary
+
+
 @pytest.mark.parametrize("tile8", [False, True])
 @pytest.mark.parametrize("rows", [1, 7, 1024, 8192, 65536, 262144, 393216])
-def test_installed_rotary_bitwise_equal_and_preserves_inputs(monkeypatch, tile8, rows):
+def test_installed_rotary_bitwise_equal_and_preserves_inputs(
+    monkeypatch, tile8, rows, apply_rotary
+):
     monkeypatch.setenv("VLLM_HCU_VISION_ROPE_TILE8", "1" if tile8 else "0")
     qkv = torch.randn(rows, 1, 3456, device="cuda", dtype=torch.bfloat16)
     cos = torch.randn(rows, 36, device="cuda", dtype=torch.bfloat16)
@@ -28,7 +38,7 @@ def test_installed_rotary_bitwise_equal_and_preserves_inputs(monkeypatch, tile8,
 
 
 @pytest.mark.parametrize("tile8", [False, True])
-def test_changed_input_graph_compile_and_audit(monkeypatch, tile8):
+def test_changed_input_graph_compile_and_audit(monkeypatch, tile8, apply_rotary):
     monkeypatch.setenv("VLLM_HCU_VISION_ROPE_TILE8", "1" if tile8 else "0")
     qkv = torch.randn(8192, 1, 3456, device="cuda", dtype=torch.bfloat16)
     cos = torch.randn(8192, 36, device="cuda", dtype=torch.bfloat16)

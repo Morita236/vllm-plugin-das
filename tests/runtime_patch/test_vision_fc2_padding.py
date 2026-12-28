@@ -29,7 +29,12 @@ def test_padding_cache_tracks_real_loader_reload_and_lifetime(inference, loader)
     with torch.inference_mode() if inference else nullcontext():
         weight = torch.nn.Parameter(torch.ones(1152, 4304, dtype=torch.int8), requires_grad=False)
         layer.weight = weight
-        weight.load_row_parallel_weight = lambda loaded_weight, is_quantization: weight.data.copy_(loaded_weight)
+        weight_ref = weakref.ref(weight)
+
+        def load_row_parallel_weight(loaded_weight, is_quantization):
+            weight_ref().data.copy_(loaded_weight)
+
+        weight.load_row_parallel_weight = load_row_parallel_weight
         load = getattr(layer, loader)
         weight.weight_loader = load
         load(weight, torch.ones_like(weight))
@@ -48,7 +53,7 @@ def test_padding_cache_tracks_real_loader_reload_and_lifetime(inference, loader)
         third = fn(weight, weight.data_ptr(), vision_padded_linear._version(weight))
         assert third is first and third[:, :4304].eq(2 if inference else 3).all()
         # No global cache owns either the Parameter or its padded allocation.
-        refs = weakref.ref(weight), weakref.ref(first)
+        refs = weight_ref, weakref.ref(first)
         del layer, load, weight, first, second, third
         gc.collect()
         assert all(ref() is None for ref in refs)
@@ -146,17 +151,29 @@ def test_fc2_guard_rejects_non_equivalent_routes(unsupported):
         )
 
 
-@pytest.mark.parametrize("audit", [False, True])
-def test_mlp_passes_padded_operands_and_fails_on_audit_mismatch(monkeypatch, audit):
+@pytest.mark.parametrize(
+    "audit,output,reference,mismatch",
+    [
+        (False, 42.0, 99.0, False),
+        (True, 42.0, 99.0, True),
+        (True, 0.0, -0.0, True),
+        (True, float("nan"), float("nan"), False),
+    ],
+)
+def test_mlp_passes_padded_operands_and_audits_bits(
+    monkeypatch, audit, output, reference, mismatch
+):
     x = torch.tensor(1)
     projected = x + 1
     q, s = torch.tensor(3), torch.tensor(4)
+    actual = torch.tensor([output], dtype=torch.bfloat16)
+    expected = torch.tensor([reference], dtype=torch.bfloat16)
     calls = []
     fc2 = SimpleNamespace(
         weight=torch.tensor(5),
         weight_scale=torch.tensor(6),
         bias=torch.tensor(7),
-        _forward_with_hcu_quanted=lambda *_: torch.tensor(999),
+        _forward_with_hcu_quanted=lambda *_: expected,
     )
 
     class MLP:
@@ -188,15 +205,15 @@ def test_mlp_passes_padded_operands_and_fails_on_audit_mismatch(monkeypatch, aud
             and b is fc2.bias
         )
         calls.append("padded")
-        return torch.tensor(42)
+        return actual
 
     monkeypatch.setattr(vision_padded_linear, "vision_padded_linear", native)
     patch.apply_to_module(target)
-    if audit:
+    if mismatch:
         with pytest.raises(RuntimeError, match="changed"):
             MLP().forward(x)
     else:
-        assert MLP().forward(x).item() == 42
+        assert MLP().forward(x) is actual
     assert calls == ["padded"]
 
 

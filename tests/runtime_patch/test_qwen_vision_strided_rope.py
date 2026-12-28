@@ -1,3 +1,5 @@
+import builtins
+import sys
 from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
@@ -5,6 +7,19 @@ import torch
 
 from vllm_hcu.ops import vision_strided_rotary as rotary_op
 from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as patch
+
+
+def _stub_rotary(monkeypatch):
+    # Dispatch checks callable identity and kernel indexing without launching.
+    rotary = ModuleType("flash_attn.ops.triton.rotary")
+
+    def apply_rotary(*args, **kwargs):
+        pytest.fail("dispatch tests must not execute FlashAttention")
+
+    rotary.apply_rotary = apply_rotary
+    rotary.rotary_kernel = {}
+    monkeypatch.setitem(sys.modules, rotary.__name__, rotary)
+    return rotary
 
 
 @pytest.mark.parametrize(
@@ -33,7 +48,6 @@ from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as patch
     ],
 )
 def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
-    from flash_attn.ops.triton.rotary import apply_rotary
     from torch._subclasses.fake_tensor import FakeTensorMode
     from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
@@ -51,7 +65,8 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
     torch.nn.Module.__init__(rope)
     rope.is_neox_style = unsupported != "rope_style"
     rope.enable_fp32_compute = unsupported == "fp32"
-    rope.apply_rotary_emb_flash_attn = apply_rotary
+    rotary = _stub_rotary(monkeypatch)
+    rope.apply_rotary_emb_flash_attn = rotary.apply_rotary
     rope._forward_method = MethodType(
         ApplyRotaryEmb.forward_native
         if unsupported == "rope_dispatch"
@@ -99,14 +114,11 @@ def test_strict_guard_preserves_unqualified_paths(monkeypatch, unsupported):
             dtype=torch.float32 if unsupported == "cos_dtype" else torch.bfloat16,
         )
         sin = torch.empty(8, 36, device="cuda", dtype=torch.bfloat16)
-        import builtins
-        import sys
-
-        target = "flash_attn.ops.triton.rotary"
+        target = rotary.__name__
         if unsupported == "inactive":
             rope.apply_rotary_emb_flash_attn = None
         if unsupported in ("apply_rotary", "rotary_kernel"):
-            monkeypatch.delattr(sys.modules[target], unsupported)
+            monkeypatch.delattr(rotary, unsupported)
         real_import = builtins.__import__
 
         def guarded_import(name, *args, **kwargs):
@@ -207,7 +219,6 @@ def test_fake_contiguous_qk_output_is_independent_of_v():
 def test_global_hooks_keep_original_qkv_and_rotary_calls(
     monkeypatch, bias_rotary, target_name, hook_kind
 ):
-    from flash_attn.ops.triton.rotary import apply_rotary
     from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
     from vllm_hcu.ops import vision_bias_rotary as bias_op
@@ -246,7 +257,7 @@ def test_global_hooks_keep_original_qkv_and_rotary_calls(
     rope = object.__new__(ApplyRotaryEmb)
     torch.nn.Module.__init__(rope)
     rope.is_neox_style, rope.enable_fp32_compute = True, False
-    rope.apply_rotary_emb_flash_attn = apply_rotary
+    rope.apply_rotary_emb_flash_attn = _stub_rotary(monkeypatch).apply_rotary
     rope._forward_method = MethodType(ApplyRotaryEmb.forward_hip, rope)
 
     class Attention:

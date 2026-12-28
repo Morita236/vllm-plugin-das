@@ -109,6 +109,8 @@ def test_kernel_rejects_unsupported_cpu_input(shape, dtype):
         "strided",
         "tanh",
         "scheme",
+        "missing_method_support",
+        "method_declines",
         "wrapper",
         "rank3",
         "fc2_hook",
@@ -148,6 +150,9 @@ def test_fusion_guard_rejects_non_equivalent_routes(monkeypatch, unsupported):
     fc2 = object.__new__(cls)
     torch.nn.Module.__init__(fc2)
     fc2.scheme = object() if unsupported == "scheme" else scheme
+    fc2.quant_method = SimpleNamespace()
+    if unsupported != "missing_method_support":
+        fc2.quant_method.supports_quanted_inputs = lambda: unsupported != "method_declines"
     fc2.tp_size = 2 if unsupported == "tp" else 1
     fc2._forward_with_hcu_quanted = lambda *_: None
     mlp = SimpleNamespace(
@@ -187,6 +192,7 @@ def test_real_module_hooks_modify_fallback_outputs(monkeypatch):
     monkeypatch.setattr(henvs, 'VLLM_HCU_USE_FUSED_RMS_QUANT', False)
     fc2 = object.__new__(RowParallelLinear);torch.nn.Module.__init__(fc2)
     fc2.scheme, fc2.tp_size = scheme, 1
+    fc2.quant_method = SimpleNamespace(supports_quanted_inputs=lambda: True)
     fc2.forward = MethodType(lambda self, x: x + 3, fc2)
     fc2._forward_with_hcu_quanted = lambda *_: pytest.fail('hooks bypassed')
     class MLP:

@@ -1,4 +1,4 @@
-// Independent numerical probe; not loaded by the serving plugin.
+// Optional gfx936 vision LayerNorm + INT8 library built by tools/build_vision_norm_quant.py.
 // Welford/vectorization reference: PyTorch v2.11.0 layer_norm_kernel.cu.
 #include <hip/hip_runtime.h>
 #include <c10/util/BFloat16.h>

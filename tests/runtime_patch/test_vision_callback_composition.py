@@ -35,7 +35,8 @@ def test_untracked_fc2_required_only_for_actual_split_padding(monkeypatch, split
 
 @pytest.mark.parametrize('residual_enabled', [False, True])
 @pytest.mark.parametrize('reverse_install', [False, True])
-def test_three_callbacks_keep_installed_routes(monkeypatch, residual_enabled, reverse_install):
+@pytest.mark.parametrize('override_mlp', [False, True])
+def test_three_callbacks_keep_installed_routes(monkeypatch, residual_enabled, reverse_install, override_mlp):
     from vllm_hcu.ops import gelu_quant, vision_bias_residual, vision_strided_rotary
     calls = []
     for key in ('VLLM_HCU_VISION_GELU_QUANT', 'VLLM_HCU_VISION_BIAS_GELU_QUANT',
@@ -113,10 +114,34 @@ def test_three_callbacks_keep_installed_routes(monkeypatch, residual_enabled, re
     for patch, target in installations:
         assert not patch.apply_to_module(target)
     block = Block()
-    block(torch.ones(2, 1, 1152, dtype=torch.bfloat16), None, None, None, None, None)
+    args = (torch.ones(2, 1, 1152, dtype=torch.bfloat16), None, None, None, None, None)
+    expected = block(*args)
     assert calls.count('rope') == calls.count('gelu') == 1
     assert calls.count('residual') == int(residual_enabled)
     assert 'native_attention' not in calls and 'native_mlp' not in calls
+    eager_calls = calls.copy()
+    calls.clear()
+    if override_mlp:
+        # Install before capture. The normalized input must reach the
+        # replacement exactly once, regardless of callback order.
+        def custom_mlp(x):
+            calls.append('custom_mlp')
+            return x + 7
+
+        block.mlp.forward = custom_mlp
+        compiled = torch.compile(block, backend="eager", fullgraph=True)
+        for run in (block, compiled):
+            calls.clear()
+            torch.testing.assert_close(run(*args), torch.full_like(expected, 11))
+            assert calls == ['rope', 'custom_mlp']
+        del block.mlp.forward
+        calls.clear()
+        torch.testing.assert_close(block(*args), expected)
+        assert calls == eager_calls
+        return
+    compiled = torch.compile(block, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(*args), expected)
+    assert calls == eager_calls
     # Residual success bypasses MLP.forward intentionally. Its independently
     # installed callback must still remain reachable for other callers.
     calls.clear()

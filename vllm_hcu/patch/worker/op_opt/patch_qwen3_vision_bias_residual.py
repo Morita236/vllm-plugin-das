@@ -81,7 +81,8 @@ def _forward_mlp_residual(mlp, x, residual, quanted_norm=None, input_norm=None):
         raw = vision_padded_linear(
             *quanted, mlp.linear_fc2.weight, mlp.linear_fc2.weight_scale, bias=None
         )
-        logger.info_once("HCU vision FC2 split padding selected")
+        if not torch.compiler.is_compiling():
+            logger.info_once("HCU vision FC2 split padding selected")
     else:
         quanted = gelu_quant_int8(projected, mlp.linear_fc1.bias)
         raw = mlp.linear_fc2.quant_method.apply(
@@ -89,7 +90,8 @@ def _forward_mlp_residual(mlp, x, residual, quanted_norm=None, input_norm=None):
         )
         del projected
     del quanted
-    logger.info_once("HCU vision MLP bias residual fusion selected from %s", __file__)
+    if not torch.compiler.is_compiling():
+        logger.info_once("HCU vision MLP bias residual fusion selected from %s", __file__)
     return vision_bias_residual(raw, mlp.linear_fc2.bias, residual)
 
 
@@ -140,6 +142,7 @@ def apply_to_module(module: ModuleType) -> bool:
             not enabled
             or type(self) is not cls
             or type(self.mlp) is not mlp_cls
+            or "forward" in self.mlp.__dict__
             or not _supports(self.mlp, x)
         ):
             return original(

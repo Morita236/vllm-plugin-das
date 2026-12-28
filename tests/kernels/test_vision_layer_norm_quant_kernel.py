@@ -1,9 +1,12 @@
 import pytest
 import torch
 
+
 def _supported_device():
-    return (torch.cuda.is_available() and bool(torch.version.hip)
-            and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx936")
+    if not torch.cuda.is_available() or not torch.version.hip:
+        return False
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return props.gcnArchName.split(":")[0] == "gfx936"
 
 
 pytestmark = [

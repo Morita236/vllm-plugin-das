@@ -60,6 +60,23 @@ def test_actual_core_process_without_upgrade_loses_loader(monkeypatch):
     assert getattr(owner.weight,'weight_loader',default) is default
 
 
+@pytest.mark.parametrize("split", [False, True])
+def test_sleep_keeps_core_default_loader(monkeypatch, split):
+    owner, _, default = actual_triton_owner(monkeypatch)
+    owner._hcu_vision_sleep_mode = True
+    monkeypatch.setenv("VLLM_HCU_VISION_FC2_PADDING", "0" if split else "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_FC2_SPLIT_PADDING", "1" if split else "0")
+    owner.quant_method.process_weights_after_loading(owner)
+    weight = owner.weight
+    load = getattr(weight, "weight_loader", default)
+    assert load is default
+    load(weight, torch.full_like(weight, 2))
+    assert weight.eq(2).all()
+    assert not pad.loader_tracked(weight)
+    assert not hasattr(weight, "_vllm_hcu_vision_pad_lock")
+    assert not hasattr(weight, "_vllm_hcu_vision_padded_cache")
+
+
 @pytest.mark.parametrize('route',['none','foreign','preforeign','tp2','masteroff','paddingoff','geluoff','wrongshape','foreignkernel','foreignprocess','foreignschemeprocess'])
 def test_unknown_process_and_loader_routes_never_upgrade(monkeypatch,route):
     from vllm_hcu.platforms import envs as henvs

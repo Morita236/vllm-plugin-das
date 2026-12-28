@@ -37,7 +37,10 @@ def _supports_fusion(mlp, x):
 
     fc2 = mlp.linear_fc2
     scheme = getattr(fc2, "scheme", None)
-    supports = getattr(scheme, "supports_quanted_inputs", None)
+    scheme_supports = getattr(scheme, "supports_quanted_inputs", None)
+    method_supports = getattr(
+        getattr(fc2, "quant_method", None), "supports_quanted_inputs", None
+    )
     return (
         henvs.custom_quantization_gemm_enabled()
         and (
@@ -49,9 +52,13 @@ def _supports_fusion(mlp, x):
         and isinstance(scheme, CompressedTensorsW8A8Int8)
         and not scheme.is_static_input_scheme
         and scheme.input_symmetric
-        and callable(supports)
-        and supports()
+        and callable(scheme_supports)
+        and scheme_supports()
         and type(fc2) is RowParallelLinear
+        # RowParallelLinear otherwise discards the pair and consumes the
+        # pre-GELU projection, which may also be missing its deferred bias.
+        and callable(method_supports)
+        and method_supports()
         and not fc2._forward_hooks
         and not fc2._forward_pre_hooks
         and not mlp.act_fn._forward_hooks
@@ -197,7 +204,8 @@ def apply_to_module(module: ModuleType) -> bool:
             output = vision_padded_linear(
                 q, scale, fc2.weight, fc2.weight_scale, fc2.bias
             )
-            logger.info_once("HCU vision FC2 K4352 padding selected from %s", __file__)
+            if not torch.compiler.is_compiling():
+                logger.info_once("HCU vision FC2 K4352 padding selected from %s", __file__)
             if os.environ.get("VLLM_HCU_VISION_FC2_PADDING_AUDIT") == "1":
                 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
@@ -205,7 +213,12 @@ def apply_to_module(module: ModuleType) -> bool:
                     projected, gelu_quant_int8(projected, bias)
                 )
                 with gpu_sync_allowed():
-                    if not torch.equal(output, reference):
+                    if not (
+                        output.dtype == reference.dtype == torch.bfloat16
+                        and torch.equal(
+                            output.view(torch.int16), reference.view(torch.int16)
+                        )
+                    ):
                         raise RuntimeError(
                             "Vision FC2 padding changed the native BF16 output"
                         )
@@ -219,11 +232,12 @@ def apply_to_module(module: ModuleType) -> bool:
             if bias is not None
             else gelu_quant_int8(projected)
         )
-        if bias is not None:
-            logger.info_once(
-                "HCU Qwen vision bias+GELU+INT8 fusion selected from %s", __file__
-            )
-        logger.info_once("HCU Qwen vision GELU+INT8 fusion selected from %s", __file__)
+        if not torch.compiler.is_compiling():
+            if bias is not None:
+                logger.info_once(
+                    "HCU Qwen vision bias+GELU+INT8 fusion selected from %s", __file__
+                )
+            logger.info_once("HCU Qwen vision GELU+INT8 fusion selected from %s", __file__)
         return self.linear_fc2._forward_with_hcu_quanted(projected, quanted)
 
     setattr(forward, _WRAPPER, True)

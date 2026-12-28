@@ -1,61 +1,86 @@
 # Exact vision FC2 padding candidate
 
-Base is `ddafbfc0` (Attention dispatch fix, exact vision GELU/INT8 and bias
-fusion). This branch does not include the unpromoted FA experiment.
-`VLLM_HCU_VISION_FC2_PADDING=1` is opt-in, default off.
+Both padding paths default to off. Set `VLLM_HCU_VISION_GELU_QUANT=1` before
+model loading and choose one path.
+
+- For ordinary FC2 padding, set `VLLM_HCU_VISION_FC2_PADDING=1`.
+- For split padding with the fused residual, set
+  `VLLM_HCU_VISION_FC2_PADDING=0`, `VLLM_HCU_VISION_FC2_SPLIT_PADDING=1`,
+  `VLLM_HCU_VISION_BIAS_GELU_QUANT=1` and `VLLM_HCU_VISION_BIAS_RESIDUAL=1`.
 
 For the qualified TP1 dynamic symmetric SlimQuant W8A8 vision RowParallelLinear
 with weight [1152,4304], emit 48 zero INT8 values from the existing GELU/quant
 kernel and consume K4352 with the same native LightOp GEMM. The real operands,
 FP32 scale, BF16 intermediate rounding and post-GEMM bias are unchanged.
-Unsupported types, schemes, hooks, master-off and layouts keep the old path.
+Unsupported types, schemes and layouts or a disabled master switch keep the
+original path. Local and global forward hooks and pre-hooks prevent bypassing
+the affected modules. Optional LayerNorm fusion falls back to the original
+module when the native library is unavailable.
 
-Original weights are intact. Padded copies are cached by Tensor identity,
-storage pointer and version; inference weights without counters use identity
-and pointer. Cache capacity is 64 and actual vision weights add about129 MiB;
-record KV capacity during model acceptance. This is an inference-only cache,
-not support for mutating inference tensors after capture.
+Install hooks and instance-specific forward overrides before compilation or
+graph capture. Recompile or recapture after changing those entry points.
 
-99 combined CPU/GPU regressions pass (including the old GELU/bias checks),
-plus2 cache-dispatch checks for regular and inference tensors. Real INT8
-operands, FP32 scales, zero tails and native BF16 outputs are bitwise equal;
-tests include262144 rows, changed-input Graph replay, fullgraph compilation
-and normal weight-version invalidation. The initial combined collection had
-duplicate test basenames; the GPU file was renamed and the failure retained.
+## Cache lifetime and reloads
 
-12 independent raw GEMM comparisons pass bitwise; large FC2 gains~14–22%,
-whereas FC1 alignment offers<1% and is omitted. The complete existing
+Each eligible weight Parameter owns its padded copy from first use until
+release. Each INT8 copy costs 1,152 × 4,352 = 5,013,504 bytes, about 129 MiB
+for 27 layers. The layer remembers the worker's sleep policy across weight
+replacement. Sleep mode disables both padding paths because a forward pass
+would allocate those copies outside the worker's weights pool. It also leaves
+Core's default loader untouched. Unpadded residual fusion remains eligible
+when both padding flags are off.
+
+The eager guard rechecks the loader binding. A layer can retain its own
+`weight_loader` or `weight_loader_v2`. The verified TP1 SlimQuant W8A8
+Triton path can also replace a weight that had one of these loaders. When
+GELU quantization, custom quantized GEMM and padding are enabled, the plugin
+wraps Core's `default_weight_loader` if the final contiguous Parameter has
+either no loader attribute or that exact default. Outside this verified path,
+a missing loader disables padding. A loader set to `None` or a foreign
+callable also disables padding.
+
+Tracked loaders refresh existing copies in place. V1 and V2 runner reloads
+and worker `finish_weight_update` also refresh them after direct writes that
+bypass loaders. The refresh runs under `torch.inference_mode()`, copies the
+first 4,304 columns and zeros the last 48 while preserving captured addresses.
+Pointer and version checks alone cannot detect all writes through `.data` or
+to inference tensors. Use the supported reload APIs and order updates before
+inference or graph replay. Recapture after replacing a Parameter, changing
+the loader binding or moving the allocation to another device.
+
+## Historical measurements
+
+The original experiment used base `ddafbfc0` with the attention dispatch fix,
+exact vision GELU/INT8 and bias fusion. It excluded the FA experiment.
+
+The original run passed 99 combined CPU/GPU regressions (including the old
+GELU/bias checks) plus 2 cache-dispatch checks for regular and inference
+tensors. Real INT8 operands, FP32 scales, zero tails and native BF16 outputs
+were bitwise equal. Tests covered 262,144 rows, changed-input graph replay,
+fullgraph compilation and normal weight-version invalidation. The initial
+combined collection had duplicate test basenames. The GPU file was renamed
+and the failure retained.
+
+All 12 independent raw GEMM comparisons passed bitwise. Large FC2 cases gained
+about 14–22%. FC1 alignment gained less than 1% and was omitted. The complete
 bias/GELU/quant+FC2 pipeline, including padding stores and cached execution,
-is~1.04–1.075x faster over5 shapes, also bitwise equal. These are microbenchmarks.
+was about 1.04–1.075× faster over 5 shapes, also bitwise equal. These are
+microbenchmarks.
 
-`VLLM_HCU_VISION_FC2_PADDING_AUDIT=1` compares the whole optimized MLP
-output to the original prequantized FC2 on actual model activations and fails
-on any bit difference. This diagnostic is excluded from timed rounds.
-Real32 audit and OFF/ON timing/trace acceptance are in progress; no new
-full550 throughput is claimed. Original vLLM, FA, LightOp and hcu_ops stay
-unchanged; only plugin Python/Triton code changes.
+## Regression coverage and pending HCU checks
 
-### Review fixes: loading lifecycle and hooks
+The CPU tests in `tests/runtime_patch/test_vision_fc2_padding.py`,
+`test_vision_default_loader.py` and `test_vision_padding_reload.py` isolate
+loader and reload code from device registration. They check dispatch, cache
+lifetime, same-address updates and refresh outside the inference context.
 
-Padded copies are now owned by the live Parameter, with no global strong cache.
-Only the tracked HCU RowParallel loader lifecycle qualifies the model's padding
-path. Both loader variants refresh an existing padded allocation in place after
-loading; the SlimQuant post-load stage marks the final Parameter when the layer
-uses that exact tracked implementation. Untracked layers retain their ordinary
-FC2 path. Same-storage reloads therefore update already-captured consumers;
-allocation/device changes still require the model's ordinary recapture policy.
-Model loading and inference retain the caller's existing stream/order contract.
+On gfx936, run `python -m pytest -q tests/kernels/test_vision_fc2_padding_kernel.py`
+to compare graph replay after reload with unpadded GEMM for both routes.
+On a real worker, check outputs, resident memory and KV capacity after the
+first forward, sleep, wake and weight update. Verify that sleep mode keeps
+both padding paths inactive.
 
-CPU regressions execute the exact RowParallel loader/helper AST independently
-of unrelated platform registration, covering normal and inference tensors,
-`.data.copy_` reload, stable padded pointers and weight-lifetime release. Device
-regressions compare a Graph consumer after reload against the unchanged GEMM.
-Both local and global hooks conservatively disable bypass paths; optional
-LayerNorm fusion declines unavailable native libraries and retains original
-LayerNorm module calls, including global hooks.
-
-After quantization postprocessing, the final Parameter must still expose this
-layer's canonical `weight_loader` or `weight_loader_v2`; missing or foreign
-bindings disable padding. Runtime guards recheck that binding before eager
-reuse. A captured Graph assumes this qualified binding stays fixed; changing
-loader binding or replacing a Parameter after capture requires recapture.
+For ordinary padding, `VLLM_HCU_VISION_FC2_PADDING_AUDIT=1` compares the MLP
+output with unpadded prequantized FC2 on actual activations. Disable the audit
+for timed runs. The Real32 audit and off/on timing and trace checks remain
+pending for this revision. No new full550 throughput is claimed.
