@@ -18,7 +18,15 @@ def _gfx936(device):
 
 @functools.lru_cache(maxsize=8)
 def _variant(original, tile, warps):
-    tree = ast.parse(dedent(inspect.getsource(original)))
+    # getsource unwraps decorators, whereas exec cannot preserve the wrapper
+    # or a closure's bindings. Only specialize a plain, source-backed launcher.
+    if hasattr(original, "__wrapped__") or original.__closure__:
+        return None
+    try:
+        source = inspect.getsource(original)
+    except (OSError, TypeError):
+        return None
+    tree = ast.parse(dedent(source))
     matches = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
                and any(k.arg == "BLOCK_N" and isinstance(k.value, ast.Constant)
                        and k.value.value == 256 for k in n.keywords)]
@@ -36,11 +44,8 @@ def _variant(original, tile, warps):
 def run(original, bound):
     arguments = bound.arguments
     x, weight, states = (arguments.get(k) for k in ("x", "weight", "conv_states"))
-    if os.environ.get("VLLM_HCU_GDN_CONV_TILE_AUDIT", "0") == "1":
-        logger.info_once("HCU GDN conv contract x=%s stride=%s dtype=%s weight=%s/%s state=%s/%s grad=%s",
-                         tuple(x.shape), x.stride(), x.dtype, tuple(weight.shape), weight.dtype,
-                         tuple(states.shape), states.dtype, torch.is_grad_enabled())
-    if (not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[0] != 8192
+    if (not inspect.isfunction(original)
+            or not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[0] != 8192
             or x.shape[1] < 8192 or x.dtype != torch.bfloat16 or not x.is_cuda
             or x.stride(0) != 1 or not isinstance(weight, torch.Tensor)
             or weight.shape != (8192, 4) or weight.dtype != x.dtype
@@ -49,8 +54,13 @@ def run(original, bound):
         return original(*bound.args, **bound.kwargs)
     tile = 2048 if x.shape[1] >= 16384 else 1024
     tuned = _variant(original, tile, 8)
+    if tuned is None:
+        return original(*bound.args, **bound.kwargs)
     audit = os.environ.get("VLLM_HCU_GDN_CONV_TILE_AUDIT", "0") == "1"
     if audit:
+        logger.info_once("HCU GDN conv contract x=%s stride=%s dtype=%s weight=%s/%s state=%s/%s grad=%s",
+                         tuple(x.shape), x.stride(), x.dtype, tuple(weight.shape), weight.dtype,
+                         tuple(states.shape), states.dtype, torch.is_grad_enabled())
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Causal-conv shadow audit must run outside graph capture")
         indices = arguments.get("cache_indices")
@@ -63,7 +73,11 @@ def run(original, bound):
         states.index_copy_(0, slots, before)
     result = tuned(*bound.args, **bound.kwargs)
     if audit:
-        if not torch.equal(result, reference) or not torch.equal(states.index_select(0, slots), after):
+        # Unused cache slots can contain NaNs. Compare the actual BF16 bits,
+        # including signed zero, even when the output is channel-last.
+        if (not torch.equal(result.view(torch.int16), reference.view(torch.int16))
+                or not torch.equal(states.index_select(0, slots).view(torch.int16),
+                                   after.view(torch.int16))):
             raise RuntimeError("Causal-conv tuned output or cached state differs from the original")
         logger.info("HCU GDN causal-conv audit rows=%d tile=%d output_and_state=bitwise", x.shape[1], tile)
     logger.info_once("HCU GDN causal-conv channel tile selected (1024/2048, 8 warps)")

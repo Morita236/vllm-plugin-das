@@ -275,13 +275,14 @@ def test_reused_bounds_follow_runtime_policy_and_ck_availability(monkeypatch):
     build('1', backend.AITER, None)
 
 
-@pytest.mark.parametrize('snapshot', [False, True])
-def test_capture_skips_bounds_and_first_ck_lookup(monkeypatch, snapshot):
+@pytest.mark.parametrize('snapshot,master', [(False, '1'), (True, '1'), (True, '0')])
+def test_capture_skips_bounds_and_first_ck_lookup(monkeypatch, snapshot, master):
     rule, args, native = fixture(monkeypatch, (0, 4096, 8192), snapshot)
     monkeypatch.setattr(backend, '_prefill_requested', backend.AITER)
     load = Mock(return_value=None)
     monkeypatch.setattr(ck, '_load_ck_kernels', load)
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
     cu = args[-1]
     for split in (4096, 2048):
         cu.values[1] = split
@@ -290,8 +291,50 @@ def test_capture_skips_bounds_and_first_ck_lookup(monkeypatch, snapshot):
     assert cu.copies == 0
     load.assert_not_called()
 
-    # Capture must not mark the optional backend unavailable for eager calls.
+    # The final replay left a different split in the same device buffer.
+    # Do not reuse the capture-time CPU snapshot when returning to eager.
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
-    cu.values[1] = 4096
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '1')
     assert rule.forward_native(*args)[0] == 'native'
     load.assert_called_once_with()
+    assert not hasattr(cu, ck._HOST_BOUNDS)
+    assert cu.copies == 1
+    # A confirmed miss must bypass metadata even with a new batch.
+    cu.values[1] = 6144
+    assert rule.forward_native(*args)[0] == 'native'
+    assert native.call_args.args[1] == (0, 6144, 8192)
+    assert cu.copies == 1
+    load.assert_called_once_with()
+
+
+@pytest.mark.parametrize('field', ['output', 'state'])
+@pytest.mark.parametrize('invalid', [float('inf'), float('nan')])
+@pytest.mark.parametrize('bad_reference', [False, True])
+def test_audit_rejects_nonfinite_result_on_either_side(
+        monkeypatch, field, invalid, bad_reference):
+    capture = Mock()
+    monkeypatch.setattr(ck, '_capture_failure', capture)
+    actual = torch.zeros(3)
+    expected = torch.zeros_like(actual)
+    (expected if bad_reference else actual)[1] = invalid
+    with pytest.raises(AssertionError, match=field):
+        ck._audit_result(field, actual, expected)
+    capture.assert_called_once_with(field)
+
+
+@pytest.mark.parametrize('device,arch,eligible', [
+    (0, 'gfx936:sramecc+', True), (0, 'gfx9360', False),
+    (0, 'gfx938', False), (0, '', False), (1, 'gfx936', False),
+])
+def test_only_qualifies_current_gfx936_device(monkeypatch, device, arch, eligible):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        q = torch.empty(1, 8192, 16, 128, device='cuda:0', dtype=torch.bfloat16)
+        v = torch.empty(1, 8192, 32, 128, device='cuda:0', dtype=torch.bfloat16)
+        g = torch.empty(1, 8192, 32, device='cuda:0', dtype=torch.float32)
+        cu = torch.empty(3, dtype=torch.int32, device='cuda:0')
+        props = SimpleNamespace(gcnArchName=arch) if arch else SimpleNamespace()
+        monkeypatch.setattr(torch.cuda, 'current_device', lambda: device)
+        monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: props)
+        assert ck._supported(q, q, v, g, g, None, cu, False, None) is eligible

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import math
 import os
 
 import torch
@@ -109,6 +110,28 @@ def _raise_audit_failure(field, shape, maximum, relative, *sample):
     raise failure
 
 
+def _audit_result(field, actual, expected, *sample):
+    if actual is None or expected is None or (
+        actual.shape != expected.shape or actual.dtype != expected.dtype
+    ):
+        raise AssertionError(f'CK prefill {field} does not match native shape or dtype')
+    expected = expected.to(device=actual.device)
+    delta = actual.float() - expected.float()
+    relative = (delta.square().mean() / expected.float().square().mean().clamp_min(1e-12)).sqrt().item()
+    maximum = delta.abs().max().item()
+    elementwise = torch.allclose(actual, expected, atol=.002, rtol=.03)
+    # Long ragged states can have isolated near-zero outliers. Use the
+    # tensor-scale limit for state only, and retain the RMS limit for both.
+    acceptable = (elementwise if field == 'output'
+                  else maximum <= .002 + .03 * expected.abs().max().item())
+    # An infinite native state can produce inf <= inf and a NaN RMS.
+    # Neither metric is meaningful if either input contains nonfinite values.
+    if not (math.isfinite(maximum) and math.isfinite(relative)
+            and acceptable and relative <= .02):
+        _raise_audit_failure(field, actual.shape, maximum, relative, *sample)
+    return field, maximum, relative, elementwise
+
+
 def _supported(q, k, v, g, beta, state, cu, normalize, output, max_tokens=65535):
     if normalize or output is not None:
         return False
@@ -138,7 +161,11 @@ def _supported(q, k, v, g, beta, state, cu, normalize, output, max_tokens=65535)
         or not state.is_contiguous()
     ):
         return False
-    return torch.cuda.get_device_properties(q.device).gcnArchName.startswith('gfx936')
+    # The stream-capture query below only describes the current device.
+    if q.device.index != torch.cuda.current_device():
+        return False
+    props = torch.cuda.get_device_properties(q.device)
+    return getattr(props, 'gcnArchName', '').split(':', 1)[0] == 'gfx936'
 
 
 def install(qwen):
@@ -194,9 +221,12 @@ def install(qwen):
         if (not ck_enabled()
                 or not _supported(q, k, v, g, beta, initial_state, cu_seqlens,
                                   use_qk_l2norm_in_kernel, core_attn_out, max_tokens)
-                # D2H is unsafe during capture. Even a CPU snapshot would
-                # freeze this batch's CK grouping into subsequent replays.
                 or torch.cuda.is_current_stream_capturing()):
+            # Native capture can happen even when CK is disabled. Replay can
+            # rewrite the split without a builder call or a change in total
+            # tokens. Only a fresh builder snapshot is safe for future CK use.
+            if cpu_metadata and hasattr(cu_seqlens, _HOST_BOUNDS):
+                delattr(cu_seqlens, _HOST_BOUNDS)
             return original(self, q, k, v, g, beta, initial_state, output_final_state,
                             cu_seqlens, chunk_indices, chunk_offsets,
                             use_qk_l2norm_in_kernel, core_attn_out)
@@ -279,31 +309,15 @@ def install(qwen):
             final = None
         result = (out.unsqueeze(0), final)
         if audit:
-            if state_before is not None:
-                assert torch.equal(initial_state.view(torch.int32), state_before.view(torch.int32)), 'CK prefill mutated input state'
+            if state_before is not None and not torch.equal(
+                    initial_state.view(torch.int32), state_before.view(torch.int32)):
+                raise AssertionError('CK prefill mutated input state')
             errors = []
             for field, actual, expected in zip(('output', 'state'), result, reference):
-                if expected is None:
-                    assert actual is None
+                if field == 'state' and not output_final_state and actual is expected is None:
                     continue
-                expected = expected.to(device=q.device)
-                assert actual.shape == expected.shape and actual.dtype == expected.dtype
-                assert torch.isfinite(actual).all(), 'Nonfinite CK prefill result'
-                delta = actual.float() - expected.float()
-                relative = (delta.square().mean() / expected.float().square().mean().clamp_min(1e-12)).sqrt().item()
-                maximum = delta.abs().max().item()
-                elementwise = torch.allclose(actual, expected, atol=.002, rtol=.03)
-                # Long ragged FP32-oracle qualification finds both native
-                # pipelines have ~0.003 relative RMS state error. Isolated
-                # near-zero entries can exceed an absolute .002 comparison
-                # between two BF16-intermediate algorithms. Check state RMS
-                # and the tensor-scale maximum as well as logging allclose;
-                # output retains the stricter per-element check.
-                acceptable = elementwise if field == 'output' else maximum <= .002 + .03 * expected.abs().max().item()
-                if not acceptable or relative > .02:
-                    _raise_audit_failure(field, actual.shape, maximum, relative, q, k, v, g, beta,
-                                         initial_state, cu_seqlens, reference, result)
-                errors.append((field, maximum, relative, elementwise))
+                errors.append(_audit_result(field, actual, expected, q, k, v, g, beta,
+                                            initial_state, cu_seqlens, reference, result))
             logger.info('HCU CK GDN shadow_pass tokens=%s sequences=%s errors=%s input_state=bitwise',
                         q.shape[1], cu_seqlens.numel() - 1, errors)
         logger.info_once('HCU CK GDN prefill active: normalized contiguous BF16, natural g, VK state, streaming32768 workspace')

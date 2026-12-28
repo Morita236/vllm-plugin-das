@@ -43,10 +43,14 @@ def grouped_prefill(q, k, v, g, beta, initial_state, boundaries, kernel, flags, 
             assert carry_sequence == first
             if len(group) == 1:
                 state = carry
+            elif state is None:
+                # Build the packed input directly, avoiding a second zero tail.
+                state = carry.new_empty((len(group), *carry.shape[1:]))
+                state[:1].copy_(carry)
+                state[1:].zero_()
             else:
-                rest = state[1:] if state is not None else torch.zeros(
-                    (len(group) - 1, 32, 128, 128), dtype=torch.float32, device=q.device)
-                state = torch.cat((carry, rest), dim=0)
+                state = torch.cat((carry, state[1:]), dim=0)
+            del carry
         # Single-sequence groups use the validated fixed entry. Packed groups
         # still use native derive_meta (including its D2H); do not claim this
         # prototype removes every synchronization.
@@ -63,5 +67,6 @@ def grouped_prefill(q, k, v, g, beta, initial_state, boundaries, kernel, flags, 
         # alive; never use the writable global destination as an initial state.
         carry = states[-1:] if end < boundaries[last + 1] else None
         carry_sequence = last if carry is not None else None
-        del part
+        # Release completed states before the next CK workspace allocation.
+        del part, states, state
     return output, final
