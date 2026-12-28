@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import os
-from types import ModuleType
+from types import MethodType, ModuleType
 
 import torch
 from vllm.logger import init_logger
@@ -47,11 +48,20 @@ def _supports(attention, x, cos, sin):
         and qkv.tp_size == 1
         and type(attention.proj) is RowParallelLinear
         and attention.proj.tp_size == 1
+        and "forward" not in qkv.__dict__
+        and QKVParallelLinear.forward is getattr(
+            type(attention), "_vllm_hcu_vision_qkv_forward", QKVParallelLinear.forward
+        )
         and not qkv._forward_hooks
         and not qkv._forward_pre_hooks
         and type(rope) is ApplyRotaryEmb
-        and getattr(getattr(rope, "_forward_method", None), "__func__", None)
-        is ApplyRotaryEmb.forward_hip
+        and "forward" not in rope.__dict__
+        and ApplyRotaryEmb.forward is getattr(
+            type(attention), "_vllm_hcu_vision_rope_forward", ApplyRotaryEmb.forward
+        )
+        # Dynamo can trace direct method access but may take getattr's default.
+        and isinstance(getattr(rope, "_forward_method", None), MethodType)
+        and rope._forward_method.__func__ is ApplyRotaryEmb.forward_hip
         and rope.is_neox_style
         and not rope.enable_fp32_compute
         and callable(getattr(rope, "apply_rotary_emb_flash_attn", None))
@@ -109,6 +119,7 @@ def _supports_bias_projection(attention, x):
 
 def _supports_output_residual(attention, context, residual):
     from vllm.model_executor.layers.linear import RowParallelLinear
+
     from vllm_hcu.platforms import envs as henvs
 
     proj = attention.proj
@@ -120,6 +131,10 @@ def _supports_output_residual(attention, context, residual):
         and proj.tp_size == 1
         and proj.return_bias
         and not proj.skip_bias_add
+        and "forward" not in proj.__dict__
+        and RowParallelLinear.forward is getattr(
+            type(attention), "_vllm_hcu_vision_proj_forward", RowParallelLinear.forward
+        )
         and not proj._forward_hooks
         and not proj._forward_pre_hooks
         and type(method).__name__ == "SlimQuantW4A8Int8LinearMethod"
@@ -176,7 +191,15 @@ def apply_to_module(module: ModuleType) -> bool:
         "true",
     )
     if enabled:
+        from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+        from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
         from vllm_hcu.ops.vision_strided_rotary import vision_strided_rotary
+
+        # QKV and the output projection can share the MLP's linear forwards.
+        cls._vllm_hcu_vision_qkv_forward = inspect.unwrap(QKVParallelLinear.forward)
+        cls._vllm_hcu_vision_rope_forward = inspect.unwrap(ApplyRotaryEmb.forward)
+        cls._vllm_hcu_vision_proj_forward = inspect.unwrap(RowParallelLinear.forward)
     bias_enabled = os.environ.get("VLLM_HCU_VISION_BIAS_ROTARY", "0").lower() in (
         "1",
         "true",

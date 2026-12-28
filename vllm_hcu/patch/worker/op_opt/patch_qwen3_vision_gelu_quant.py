@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import os
 from types import ModuleType
 
@@ -28,8 +29,38 @@ _INSTALLED_FORWARD = "_vllm_hcu_vision_gelu_quant_forward"
 logger = init_logger("vllm." + __name__)
 
 
+def _record_forwards(mlp_cls):
+    # The first callback to install owns the snapshot. A second callback
+    # must not adopt a wrapper added in between. Keep state local to this MLP.
+    if _INSTALLED_FORWARD in vars(mlp_cls):
+        return
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+    # Compare against the unwrapped functions, but never call them directly.
+    # A pre-existing decorator must keep control of its module.
+    setattr(mlp_cls, _INSTALLED_FORWARD, inspect.unwrap(getattr(mlp_cls, "forward", None)))
+    mlp_cls._vllm_hcu_vision_fc1_forward = inspect.unwrap(ColumnParallelLinear.forward)
+    mlp_cls._vllm_hcu_vision_act_forward = inspect.unwrap(torch.nn.GELU.forward)
+    mlp_cls._vllm_hcu_vision_fc2_forward = inspect.unwrap(RowParallelLinear.forward)
+
+
 def _has_activation_or_fc2_override(mlp):
-    return "forward" in mlp.act_fn.__dict__ or "forward" in mlp.linear_fc2.__dict__
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    # A custom FC2 callable may have no instance dictionary. In that case
+    # we cannot establish that it is safe to bypass the module call.
+    fc2_state = getattr(mlp.linear_fc2, "__dict__", None)
+    return (
+        "forward" in mlp.act_fn.__dict__
+        or fc2_state is None
+        or "forward" in fc2_state
+        or torch.nn.GELU.forward is not getattr(
+            type(mlp), "_vllm_hcu_vision_act_forward", torch.nn.GELU.forward
+        )
+        or RowParallelLinear.forward is not getattr(
+            type(mlp), "_vllm_hcu_vision_fc2_forward", RowParallelLinear.forward
+        )
+    )
 
 
 def _supports_fusion(mlp, x):
@@ -96,6 +127,9 @@ def _supports_bias_projection(mlp, x):
     return (
         type(fc1) is ColumnParallelLinear
         and "forward" not in fc1.__dict__
+        and ColumnParallelLinear.forward is getattr(
+            type(mlp), "_vllm_hcu_vision_fc1_forward", ColumnParallelLinear.forward
+        )
         and getattr(fc1, "tp_size", None) == 1
         and not getattr(fc1, "return_bias", True)
         and not getattr(fc1, "skip_bias_add", True)
@@ -177,6 +211,9 @@ def apply_to_module(module: ModuleType) -> bool:
         "true",
     )
     if enabled:
+        _record_forwards(cls)
+        enabled = original is getattr(cls, _INSTALLED_FORWARD)
+    if enabled:
         from vllm_hcu.ops.gelu_quant import gelu_quant_int8
     padded_enabled = os.environ.get("VLLM_HCU_VISION_FC2_PADDING", "0").lower() in (
         "1",
@@ -249,7 +286,8 @@ def apply_to_module(module: ModuleType) -> bool:
 
     setattr(forward, _WRAPPER, True)
     setattr(cls, "_vllm_hcu_original_vision_mlp_forward", original)
-    setattr(cls, _INSTALLED_FORWARD, forward)
+    if enabled:
+        setattr(cls, _INSTALLED_FORWARD, forward)
     setattr(cls, "forward", forward)
     setattr(cls, _MARKER, True)
     return True

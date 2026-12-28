@@ -9,6 +9,44 @@ from vllm_hcu.patch.worker.op_opt import patch_qwen3_vision_gelu_quant as gelu
 from vllm_hcu.patch.worker.op_opt import patch_qwen_vision_strided_rope as rope
 
 
+@pytest.mark.parametrize("order", ["before", "between"])
+def test_existing_mlp_wrapper_keeps_control(monkeypatch, order):
+    monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_RESIDUAL", "1")
+    monkeypatch.setattr(residual, "_supports", lambda *_: True)
+    calls = []
+
+    class MLP(torch.nn.Module):
+        def forward(self, x):
+            return x
+
+    class Block(torch.nn.Module):
+        def forward(self, x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin,
+                    max_seqlen, sequence_lengths):
+            return x + self.mlp(x)
+
+    qwen = ModuleType(gelu.TARGET_MODULE)
+    qwen.Qwen3_VisionMLP, qwen.Qwen3_VisionBlock = MLP, Block
+    if order == "between":
+        assert residual.apply_to_module(qwen)
+    original = MLP.forward
+
+    @functools.wraps(original)
+    def wrapped(self, x):
+        calls.append("wrapper")
+        return original(self, x) + 7
+
+    MLP.forward = wrapped
+    assert gelu.apply_to_module(qwen)
+    if order == "before":
+        assert residual.apply_to_module(qwen)
+    block = Block()
+    block.mlp = MLP()
+    x = torch.ones(2, 1, 1152, dtype=torch.bfloat16)
+    assert torch.equal(block(x, None, None, None, None, None), x + x + 7)
+    assert calls == ["wrapper"]
+
+
 @pytest.mark.parametrize('split', [False, True])
 def test_untracked_fc2_required_only_for_actual_split_padding(monkeypatch, split):
     class CUDAAdmission(torch.Tensor):

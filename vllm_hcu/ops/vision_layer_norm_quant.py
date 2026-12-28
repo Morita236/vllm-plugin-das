@@ -1,6 +1,7 @@
 """Exact gfx936 BF16 LayerNorm and dynamic symmetric INT8 operands."""
 from functools import cache
 import ctypes
+import inspect
 import os
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import torch
 from vllm.logger import init_logger
 
 logger = init_logger("vllm." + __name__)
+_LAYER_NORM_FORWARD = inspect.unwrap(torch.nn.LayerNorm.forward)
 
 
 @cache
@@ -20,6 +22,8 @@ def supports(norm, x, projection):
         return False
     if not (
         type(norm) is torch.nn.LayerNorm
+        and torch.nn.LayerNorm.forward is _LAYER_NORM_FORWARD
+        and "forward" not in norm.__dict__
         and norm.normalized_shape == (1152,)
         and norm.eps == 1e-6
         and not norm._forward_hooks

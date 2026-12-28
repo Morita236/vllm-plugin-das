@@ -112,7 +112,6 @@ def apply_to_module(module: ModuleType) -> bool:
     mlp_cls = require_class(qwen, "Qwen3_VisionMLP", f"{TARGET_MODULE}.Qwen3_VisionMLP")
     if already_applied(cls, _MARKER, ((cls, "forward", TARGETS[0], _WRAPPER),)):
         return False
-    mlp_forward = getattr(mlp_cls, "forward", None)
     original = require_callable(cls, "forward", TARGETS[0])
     require_exact_signature(
         original,
@@ -128,6 +127,8 @@ def apply_to_module(module: ModuleType) -> bool:
         ),
     )
     enabled = os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL", "0") == "1"
+    if enabled:
+        mlp_patch._record_forwards(mlp_cls)
     attention_residual = os.environ.get("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0") == "1"
     audit = os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL_AUDIT", "0") == "1"
 
@@ -149,7 +150,7 @@ def apply_to_module(module: ModuleType) -> bool:
             # GELU may install after this callback. Check its actual function,
             # since functools.wraps also copies the marker to later wrappers.
             or getattr(mlp_cls, "forward", None) is not getattr(
-                mlp_cls, mlp_patch._INSTALLED_FORWARD, mlp_forward
+                mlp_cls, mlp_patch._INSTALLED_FORWARD
             )
             or not _supports(self.mlp, x)
         ):

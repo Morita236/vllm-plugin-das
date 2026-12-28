@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check dispatch and fallback behavior independently of HCU arithmetic."""
 
+import functools
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch as mock_patch
 
 import pytest
 import torch
@@ -191,8 +193,10 @@ def vision_mlp(monkeypatch):
 
     calls = []
 
-    def quantize(value):
-        calls.append("fused")
+    def quantize(value, bias=None):
+        calls.append("fused" if bias is None else "fused_bias")
+        if bias is not None:
+            value = value + bias
         return torch.nn.functional.gelu(value), None
 
     def project(layer, value, bias, x_and_scale_quanted=None):
@@ -228,7 +232,7 @@ def vision_mlp(monkeypatch):
             return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
 
     monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", "1")
-    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_GELU_QUANT", "0")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_GELU_QUANT", "1")
     monkeypatch.setenv("VLLM_HCU_VISION_FC2_PADDING", "0")
     monkeypatch.setattr(gelu_quant, "gelu_quant_int8", quantize)
     target = ModuleType(patch.TARGET_MODULE)
@@ -250,41 +254,57 @@ def test_real_module_hooks_modify_fallback_outputs(vision_mlp):
     assert calls == ["act_pre", "fc2_post"]
 
 
+def _wrap_forward(module, scope, calls, name):
+    owner = type(module) if scope == "class" else module
+    original = owner.forward
+
+    @functools.wraps(original)
+    def add_seven(*args):
+        calls.append(name)
+        return original(*args) + 7
+
+    return mock_patch.object(owner, "forward", add_seven)
+
+
+@pytest.mark.parametrize("scope", ["instance", "class"])
 @pytest.mark.parametrize("name", ["act_fn", "linear_fc2"])
-def test_instance_forward_override_preserved_until_removed(vision_mlp, name):
+def test_forward_override_preserved_until_removed(vision_mlp, name, scope):
     mlp, x, calls = vision_mlp
     x.zero_()  # Keep both orders of the +3 and +7 additions exact in BF16.
     baseline = mlp.forward(x)
     assert torch.equal(baseline, torch.full_like(x, 3))
     assert calls == ["fused"]
-    module = getattr(mlp, name)
-    original = module.forward
-
-    def add_seven(value):
-        calls.append(name)
-        return original(value) + 7
-
-    module.forward = add_seven
-    assert not patch._supports_fusion(mlp, x)
-    assert torch.equal(mlp.forward(x), baseline + 7)
-    assert calls == ["fused", name]
-    del module.forward
+    with _wrap_forward(getattr(mlp, name), scope, calls, name):
+        assert torch.equal(mlp.forward(x), baseline + 7)
+        assert calls == ["fused", name]
+        assert not patch._supports_fusion(mlp, x)
     assert torch.equal(mlp.forward(x), baseline)
     assert calls == ["fused", name, "fused"]
 
 
-def test_instance_fc1_forward_prevents_deferred_projection(vision_mlp):
+@pytest.mark.parametrize("scope", ["instance", "class"])
+def test_fc1_forward_prevents_deferred_projection(vision_mlp, scope):
     from vllm.model_executor.layers.linear import ColumnParallelLinear
 
-    mlp, x, _ = vision_mlp
+    mlp, x, calls = vision_mlp
     fc1 = object.__new__(ColumnParallelLinear)
     torch.nn.Module.__init__(fc1)
     fc1.tp_size, fc1.return_bias, fc1.skip_bias_add = 1, False, False
+    fc1.gather_output = False
     fc1.bias = torch.zeros(4304, dtype=x.dtype)
     fc1.quant_method = type("SlimQuantW4A8Int8LinearMethod", (), {
         "__module__": "vllm_hcu.model_executor.layers.quantization.slimquant_w4a8",
+        "apply": lambda self, layer, x, bias: x if bias is None else x + bias,
     })()
     mlp.linear_fc1 = fc1
+    x.zero_()
+    baseline = mlp.forward(x)
+    assert calls == ["fused_bias"]
     assert patch._supports_bias_projection(mlp, x)
-    fc1.forward = lambda value: value + 7
-    assert not patch._supports_bias_projection(mlp, x)
+
+    with _wrap_forward(fc1, scope, calls, "fc1"):
+        assert torch.equal(mlp.forward(x), baseline + 7)
+        assert calls == ["fused_bias", "fc1", "fused"]
+        assert not patch._supports_bias_projection(mlp, x)
+    assert torch.equal(mlp.forward(x), baseline)
+    assert calls[-1] == "fused_bias"

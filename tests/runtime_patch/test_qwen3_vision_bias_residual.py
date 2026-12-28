@@ -49,6 +49,35 @@ def test_strict_mlp_guard(monkeypatch, unqualified):
     assert patch._supports(mlp, x) is (unqualified is None)
 
 
+def test_slots_fc2_falls_back_before_projection(monkeypatch):
+    monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_GELU_QUANT", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_FC2_PADDING", "0")
+    calls = []
+
+    class FC2:
+        __slots__ = ()
+
+        def __call__(self, value):
+            calls.append("fc2")
+            return value + 7
+
+    class MLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear_fc1 = torch.nn.Identity()
+            self.act_fn = torch.nn.GELU()
+            self.linear_fc2 = FC2()
+
+        def forward(self, value):
+            return self.linear_fc2(self.act_fn(self.linear_fc1(value)))
+
+    x = torch.zeros(2, 1, 1152, dtype=torch.bfloat16)
+    out = patch._forward_mlp_residual(MLP(), x, x)
+    assert torch.equal(out, x + 7)
+    assert calls == ["fc2"]
+
+
 def test_mlp_uses_original_gemms_and_shared_quantized_operands(monkeypatch):
     monkeypatch.setenv("VLLM_HCU_VISION_FC2_SPLIT_PADDING", "0")
     from vllm_hcu.ops import gelu_quant, vision_bias_residual

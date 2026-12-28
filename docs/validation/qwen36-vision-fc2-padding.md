@@ -17,8 +17,15 @@ original path. Local and global forward hooks and pre-hooks prevent bypassing
 the affected modules. Optional LayerNorm fusion falls back to the original
 module when the native library is unavailable.
 
-Install hooks and instance-specific forward overrides before compilation or
-graph capture. Recompile or recapture after changing those entry points.
+The vision patches check the forward methods that fusion would skip on GELU,
+FC1, FC2, QKV, rotary embedding, the attention output projection and LayerNorm.
+An instance override or a changed class method keeps the affected module call.
+An FC2 callable without an instance dictionary also takes the safe fallback.
+The patches use function identity, so install plain class replacements after
+the vision patches and LayerNorm operator have loaded. Use `functools.wraps`
+for decorators installed earlier so the original function can be identified.
+Install customizations before compilation or graph capture. Recompile or
+recapture after changing those entry points.
 
 ## Cache lifetime and reloads
 
