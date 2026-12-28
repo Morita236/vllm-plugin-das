@@ -15,6 +15,8 @@ from vllm_hcu.patch.worker.op_opt import patch_qwen3_vision_bias_residual as pat
         "padding_on",
         "hook",
         "activation",
+        "act_fn",
+        "linear_fc2",
         "shape",
         "projection",
     ],
@@ -41,6 +43,8 @@ def test_strict_mlp_guard(monkeypatch, unqualified):
         act_fn=torch.nn.ReLU() if unqualified == "activation" else torch.nn.GELU(),
         linear_fc2=SimpleNamespace(bias=torch.ones(1152)),
     )
+    if unqualified in ("act_fn", "linear_fc2"):
+        getattr(mlp, unqualified).forward = lambda value: value + 7
     x = torch.ones(2, 2 if unqualified == "shape" else 1, 1152)
     assert patch._supports(mlp, x) is (unqualified is None)
 

@@ -24,7 +24,12 @@ PATCH_ID = "worker.op_opt.qwen3_vision.gelu_quant"
 TARGETS = (f"{TARGET_MODULE}.Qwen3_VisionMLP.forward",)
 _MARKER = "_vllm_hcu_vision_gelu_quant_applied"
 _WRAPPER = "_vllm_hcu_vision_gelu_quant_wrapper"
+_INSTALLED_FORWARD = "_vllm_hcu_vision_gelu_quant_forward"
 logger = init_logger("vllm." + __name__)
+
+
+def _has_activation_or_fc2_override(mlp):
+    return "forward" in mlp.act_fn.__dict__ or "forward" in mlp.linear_fc2.__dict__
 
 
 def _supports_fusion(mlp, x):
@@ -55,6 +60,7 @@ def _supports_fusion(mlp, x):
         and callable(scheme_supports)
         and scheme_supports()
         and type(fc2) is RowParallelLinear
+        and not _has_activation_or_fc2_override(mlp)
         # RowParallelLinear otherwise discards the pair and consumes the
         # pre-GELU projection, which may also be missing its deferred bias.
         and callable(method_supports)
@@ -89,6 +95,7 @@ def _supports_bias_projection(mlp, x):
     method = getattr(fc1, "quant_method", None)
     return (
         type(fc1) is ColumnParallelLinear
+        and "forward" not in fc1.__dict__
         and getattr(fc1, "tp_size", None) == 1
         and not getattr(fc1, "return_bias", True)
         and not getattr(fc1, "skip_bias_add", True)
@@ -242,6 +249,7 @@ def apply_to_module(module: ModuleType) -> bool:
 
     setattr(forward, _WRAPPER, True)
     setattr(cls, "_vllm_hcu_original_vision_mlp_forward", original)
+    setattr(cls, _INSTALLED_FORWARD, forward)
     setattr(cls, "forward", forward)
     setattr(cls, _MARKER, True)
     return True

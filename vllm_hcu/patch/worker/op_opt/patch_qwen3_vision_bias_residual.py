@@ -42,6 +42,8 @@ def _supports(mlp, x):
         and mlp.act_fn.approximate == "none"
         and not mlp.act_fn._forward_hooks
         and not mlp.act_fn._forward_pre_hooks
+        # Reject before projecting, otherwise fallback would run FC1 twice.
+        and not mlp_patch._has_activation_or_fc2_override(mlp)
         and mlp_patch._supports_bias_projection(mlp, x)
         and mlp_patch._supports_padded_fc2(
             mlp,
@@ -110,6 +112,7 @@ def apply_to_module(module: ModuleType) -> bool:
     mlp_cls = require_class(qwen, "Qwen3_VisionMLP", f"{TARGET_MODULE}.Qwen3_VisionMLP")
     if already_applied(cls, _MARKER, ((cls, "forward", TARGETS[0], _WRAPPER),)):
         return False
+    mlp_forward = getattr(mlp_cls, "forward", None)
     original = require_callable(cls, "forward", TARGETS[0])
     require_exact_signature(
         original,
@@ -143,6 +146,11 @@ def apply_to_module(module: ModuleType) -> bool:
             or type(self) is not cls
             or type(self.mlp) is not mlp_cls
             or "forward" in self.mlp.__dict__
+            # GELU may install after this callback. Check its actual function,
+            # since functools.wraps also copies the marker to later wrappers.
+            or getattr(mlp_cls, "forward", None) is not getattr(
+                mlp_cls, mlp_patch._INSTALLED_FORWARD, mlp_forward
+            )
             or not _supports(self.mlp, x)
         ):
             return original(

@@ -1,4 +1,5 @@
 """All three public vision callbacks coexist; no native math is substituted as proof."""
+import functools
 from types import ModuleType, SimpleNamespace
 import pytest
 import torch
@@ -35,9 +36,11 @@ def test_untracked_fc2_required_only_for_actual_split_padding(monkeypatch, split
 
 @pytest.mark.parametrize('residual_enabled', [False, True])
 @pytest.mark.parametrize('reverse_install', [False, True])
-@pytest.mark.parametrize('override_mlp', [False, True])
+@pytest.mark.parametrize('override_mlp', [None, 'instance', 'class'])
 def test_three_callbacks_keep_installed_routes(monkeypatch, residual_enabled, reverse_install, override_mlp):
     from vllm_hcu.ops import gelu_quant, vision_bias_residual, vision_strided_rotary
+    # Each case creates new classes but shares the same forward code object.
+    torch.compiler.reset()
     calls = []
     for key in ('VLLM_HCU_VISION_GELU_QUANT', 'VLLM_HCU_VISION_BIAS_GELU_QUANT',
                 'VLLM_HCU_VISION_STRIDED_ROPE'):
@@ -124,17 +127,32 @@ def test_three_callbacks_keep_installed_routes(monkeypatch, residual_enabled, re
     if override_mlp:
         # Install before capture. The normalized input must reach the
         # replacement exactly once, regardless of callback order.
-        def custom_mlp(x):
-            calls.append('custom_mlp')
-            return x + 7
+        installed = MLP.forward
+        if override_mlp == 'instance':
+            def custom_mlp(x):
+                calls.append('custom_mlp')
+                return x + 7
 
-        block.mlp.forward = custom_mlp
+            block.mlp.forward = custom_mlp
+            expected_calls = ['rope', 'custom_mlp']
+        else:
+            # wraps copies the installed callback's marker to the new function.
+            @functools.wraps(installed)
+            def wrapped(self, x):
+                calls.append('custom_mlp')
+                return installed(self, x) + 7
+
+            MLP.forward = wrapped
+            expected_calls = ['rope', 'custom_mlp', 'gelu']
         compiled = torch.compile(block, backend="eager", fullgraph=True)
         for run in (block, compiled):
             calls.clear()
             torch.testing.assert_close(run(*args), torch.full_like(expected, 11))
-            assert calls == ['rope', 'custom_mlp']
-        del block.mlp.forward
+            assert calls == expected_calls
+        if override_mlp == 'instance':
+            del block.mlp.forward
+        else:
+            MLP.forward = installed
         calls.clear()
         torch.testing.assert_close(block(*args), expected)
         assert calls == eager_calls

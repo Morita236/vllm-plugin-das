@@ -175,40 +175,116 @@ def test_fusion_guard_rejects_non_equivalent_routes(monkeypatch, unsupported):
     assert patch._supports_fusion(mlp, x) is (unsupported in (None, "rank3"))
 
 
-def test_real_module_hooks_modify_fallback_outputs(monkeypatch):
+@pytest.fixture
+def vision_mlp(monkeypatch):
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+        CompressedTensorsW8A8Int8,
+    )
     from vllm_hcu.ops import gelu_quant
     from vllm_hcu.platforms import envs as henvs
-    from vllm.model_executor.layers.linear import RowParallelLinear
-    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import CompressedTensorsW8A8Int8
-    from types import MethodType
+
     class CPUWithCudaAdmission(torch.Tensor):
         @property
-        def is_cuda(self):return True
+        def is_cuda(self):
+            return True
+
+    calls = []
+
+    def quantize(value):
+        calls.append("fused")
+        return torch.nn.functional.gelu(value), None
+
+    def project(layer, value, bias, x_and_scale_quanted=None):
+        if x_and_scale_quanted is not None:
+            value = x_and_scale_quanted[0]
+        return value + 3
+
     scheme = object.__new__(CompressedTensorsW8A8Int8)
     scheme.is_static_input_scheme, scheme.input_symmetric = False, True
-    monkeypatch.setattr(CompressedTensorsW8A8Int8, 'supports_quanted_inputs', lambda _: True, raising=False)
-    monkeypatch.setattr(henvs, 'custom_quantization_gemm_enabled', lambda: True)
-    monkeypatch.setattr(henvs, 'VLLM_HCU_USE_FUSED_SILU_MUL_QUANT', True)
-    monkeypatch.setattr(henvs, 'VLLM_HCU_USE_FUSED_RMS_QUANT', False)
-    fc2 = object.__new__(RowParallelLinear);torch.nn.Module.__init__(fc2)
-    fc2.scheme, fc2.tp_size = scheme, 1
-    fc2.quant_method = SimpleNamespace(supports_quanted_inputs=lambda: True)
-    fc2.forward = MethodType(lambda self, x: x + 3, fc2)
-    fc2._forward_with_hcu_quanted = lambda *_: pytest.fail('hooks bypassed')
+    monkeypatch.setattr(
+        CompressedTensorsW8A8Int8, "supports_quanted_inputs", lambda _: True, raising=False
+    )
+    monkeypatch.setattr(henvs, "custom_quantization_gemm_enabled", lambda: True)
+    monkeypatch.setattr(henvs, "VLLM_HCU_USE_FUSED_SILU_MUL_QUANT", True)
+    monkeypatch.setattr(henvs, "VLLM_HCU_USE_FUSED_RMS_QUANT", False)
+    fc2 = object.__new__(RowParallelLinear)
+    torch.nn.Module.__init__(fc2)
+    fc2.scheme, fc2.tp_size, fc2.tp_rank = scheme, 1, 0
+    fc2.input_is_parallel, fc2.reduce_results = True, False
+    fc2.bias, fc2.skip_bias_add, fc2.return_bias = None, False, False
+    fc2.quant_method = SimpleNamespace(supports_quanted_inputs=lambda: True, apply=project)
+    # Core without plugin registration lacks this helper. Keep its real forward.
+    if not hasattr(fc2, "_forward_with_hcu_quanted"):
+        fc2._forward_with_hcu_quanted = lambda value, pair: project(fc2, value, None, pair)
+
     class MLP:
         def __init__(self):
-            self.linear_fc1=torch.nn.Identity();self.act_fn=torch.nn.GELU();self.linear_fc2=fc2
-        def forward(self,x):return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
-    mlp=MLP();x=torch.ones(2,4304,dtype=torch.bfloat16).as_subclass(CPUWithCudaAdmission)
-    assert patch._supports_fusion(mlp,x)  # all non-hook admission is genuinely satisfied
-    calls=[]
-    mlp.act_fn.register_forward_pre_hook(lambda m,a:(calls.append('act_pre') or torch.zeros_like(a[0]),))
-    fc2.register_forward_hook(lambda m,a,y:(calls.append('fc2_post') or y+7))
-    monkeypatch.setenv('VLLM_HCU_VISION_GELU_QUANT','1')
-    monkeypatch.setenv('VLLM_HCU_VISION_BIAS_GELU_QUANT','0')
-    monkeypatch.setenv('VLLM_HCU_VISION_FC2_PADDING','0')
-    monkeypatch.setattr(gelu_quant,'gelu_quant_int8',lambda *_:pytest.fail('hooks bypassed'))
-    target=ModuleType(patch.TARGET_MODULE);target.Qwen3_VisionMLP=MLP
-    patch.apply_to_module(target)
-    torch.testing.assert_close(mlp.forward(x),torch.full_like(x,10))
-    assert calls==['act_pre','fc2_post']
+            self.linear_fc1 = torch.nn.Identity()
+            self.act_fn = torch.nn.GELU()
+            self.linear_fc2 = fc2
+
+        def forward(self, x):
+            return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+
+    monkeypatch.setenv("VLLM_HCU_VISION_GELU_QUANT", "1")
+    monkeypatch.setenv("VLLM_HCU_VISION_BIAS_GELU_QUANT", "0")
+    monkeypatch.setenv("VLLM_HCU_VISION_FC2_PADDING", "0")
+    monkeypatch.setattr(gelu_quant, "gelu_quant_int8", quantize)
+    target = ModuleType(patch.TARGET_MODULE)
+    target.Qwen3_VisionMLP = MLP
+    assert patch.apply_to_module(target)
+    mlp = MLP()
+    x = torch.ones(2, 4304, dtype=torch.bfloat16).as_subclass(CPUWithCudaAdmission)
+    assert patch._supports_fusion(mlp, x)
+    return mlp, x, calls
+
+
+def test_real_module_hooks_modify_fallback_outputs(vision_mlp):
+    mlp, x, calls = vision_mlp
+    mlp.act_fn.register_forward_pre_hook(
+        lambda m, a: (calls.append("act_pre") or torch.zeros_like(a[0]),)
+    )
+    mlp.linear_fc2.register_forward_hook(lambda m, a, y: calls.append("fc2_post") or y + 7)
+    torch.testing.assert_close(mlp.forward(x), torch.full_like(x, 10))
+    assert calls == ["act_pre", "fc2_post"]
+
+
+@pytest.mark.parametrize("name", ["act_fn", "linear_fc2"])
+def test_instance_forward_override_preserved_until_removed(vision_mlp, name):
+    mlp, x, calls = vision_mlp
+    x.zero_()  # Keep both orders of the +3 and +7 additions exact in BF16.
+    baseline = mlp.forward(x)
+    assert torch.equal(baseline, torch.full_like(x, 3))
+    assert calls == ["fused"]
+    module = getattr(mlp, name)
+    original = module.forward
+
+    def add_seven(value):
+        calls.append(name)
+        return original(value) + 7
+
+    module.forward = add_seven
+    assert not patch._supports_fusion(mlp, x)
+    assert torch.equal(mlp.forward(x), baseline + 7)
+    assert calls == ["fused", name]
+    del module.forward
+    assert torch.equal(mlp.forward(x), baseline)
+    assert calls == ["fused", name, "fused"]
+
+
+def test_instance_fc1_forward_prevents_deferred_projection(vision_mlp):
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    mlp, x, _ = vision_mlp
+    fc1 = object.__new__(ColumnParallelLinear)
+    torch.nn.Module.__init__(fc1)
+    fc1.tp_size, fc1.return_bias, fc1.skip_bias_add = 1, False, False
+    fc1.bias = torch.zeros(4304, dtype=x.dtype)
+    fc1.quant_method = type("SlimQuantW4A8Int8LinearMethod", (), {
+        "__module__": "vllm_hcu.model_executor.layers.quantization.slimquant_w4a8",
+    })()
+    mlp.linear_fc1 = fc1
+    assert patch._supports_bias_projection(mlp, x)
+    fc1.forward = lambda value: value + 7
+    assert not patch._supports_bias_projection(mlp, x)
